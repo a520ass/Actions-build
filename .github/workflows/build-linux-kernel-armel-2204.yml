@@ -121,7 +121,10 @@ jobs:
         if: steps.compile.outputs.status == 'success' && !cancelled()
         run: |
           tag="Linux_Kernel_${COMPILE_STARTINGTIME}"
+          kv="$(cat linux/include/config/kernel.release)"
+          [ -n "${kv}" ] || { echo "错误: 读不到内核版本号 linux/include/config/kernel.release"; exit 1; }
           echo "release_tag=${tag}" >> $GITHUB_OUTPUT
+          echo "kernel_version=${kv}" >> $GITHUB_OUTPUT
 
           cat > release.txt <<EOF
           本包为 armel（arm 32 位，软浮点 EABI）内核构建产物
@@ -131,7 +134,7 @@ jobs:
           - 补丁版本: ${SET_KERNEL_PATCH_VERSION}
           - 本地版本后缀: ${SET_KERNEL_LOCALVERSION}
           - 工具链: ${CROSS_COMPILE}gcc
-          - 内核版本: $(cat linux/include/config/kernel.release)
+          - 内核版本: ${kv}
           EOF
           cat release.txt
           echo "status=success" >> $GITHUB_OUTPUT
@@ -142,7 +145,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           tag="${{ steps.tag.outputs.release_tag }}"
-          title="Linux Kernel build: ${{ steps.tag.outputs.release_tag }}"
+          title="${{ steps.tag.outputs.kernel_version }} build: ${{ steps.tag.outputs.release_tag }}"
           # 先创建 tag，再基于 tag 创建 Release 并上传固件
           gh api "repos/${{ github.repository }}/git/refs" \
           --method POST \
@@ -152,4 +155,3 @@ jobs:
           --title "$title" \
           --notes-file release.txt \
           "/workdir/*"
-#（注：内容由AI生成）
