@@ -1,0 +1,174 @@
+name: Build Linux Kernel Armel Use 2204
+
+on:
+  repository_dispatch:
+  workflow_dispatch:
+    inputs:
+      set_git_repo:
+        description: "内核源码仓库（owner/repo，填 linux 表示 kernel.org 稳定版）"
+        required: true
+        default: "a520ass/linux-ufi"
+      set_git_branch:
+        description: "源码分支"
+        required: true
+        default: "zx279128s-6.18"
+      set_kernel_patch_version:
+        description: "补丁目录名（对应 patch/<名称>/）"
+        required: true
+        default: "zx279128s-6.18"
+      set_kernel_localversion:
+        description: "内核本地版本后缀"
+        required: true
+        default: "-zx279128s"
+  #schedule:
+    #- cron: "0 17 * * 0"
+
+env:
+  TZ: Asia/Shanghai
+  ARCH: arm
+  CROSS_COMPILE: arm-linux-gnueabi-
+  SET_GIT_REPO: ${{ github.event.inputs.set_git_repo }}
+  SET_GIT_BRANCH: ${{ github.event.inputs.set_git_branch }}
+  SET_KERNEL_PATCH_VERSION: ${{ github.event.inputs.set_kernel_patch_version }}
+  SET_KERNEL_LOCALVERSION: ${{ github.event.inputs.set_kernel_localversion }}
+  # frpc 调试通道的用户名
+  USERS: ${{ github.event.inputs.users || github.actor }}
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    if: github.event.repository.owner.id == github.event.sender.id
+    permissions:
+      contents: write
+
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v2
+
+      - name: 初始化编译环境
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo -E apt-get -qq update
+          sudo -E apt-get -qq install -y binfmt-support qemu-user-static gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi libc6-dev-armel-cross fakeroot simg2img img2simg bison flex pkg-config libncurses-dev libssl-dev bc unzip git devscripts debhelper libelf-dev
+          sudo -E apt-get -qq autoremove --purge
+          sudo -E apt-get -qq clean
+          sudo timedatectl set-timezone "$TZ"
+          sudo mkdir -p /workdir
+          sudo chown $USER:$GROUPS /workdir
+          echo "COMPILE_STARTINGTIME=$(date +"%Y.%m.%d-%H%M")" >> $GITHUB_ENV
+
+          set_git_url="https://github.com/${SET_GIT_REPO}.git"
+          if  [[ "linux" = "${SET_GIT_REPO}" ]]; then
+              set_git_url="https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git"
+          fi
+          echo "LINUX_GITURL=${set_git_url}" >> $GITHUB_ENV
+          echo "源码仓库: ${SET_GIT_REPO} -> ${set_git_url}"
+          echo "分支: ${SET_GIT_BRANCH}"
+          echo "补丁目录: ${SET_KERNEL_PATCH_VERSION}"
+          echo "本地版本后缀: ${SET_KERNEL_LOCALVERSION}"
+
+      - name: 检查交叉工具链
+        run: |
+          echo "ARCH=${ARCH}"
+          echo "CROSS_COMPILE=${CROSS_COMPILE}"
+          ${CROSS_COMPILE}gcc -v
+          ${CROSS_COMPILE}gcc -dumpmachine
+
+      - name: 下载内核源码
+        id: down
+        run: |
+          git clone --depth 1 -b "${SET_GIT_BRANCH}" "${LINUX_GITURL}" linux
+
+      - name: 应用内核补丁与配置
+        id: patch
+        run: |
+          cd linux/
+          ## git apply
+          for patch in `find ../patch/${SET_KERNEL_PATCH_VERSION}/*.patch | LC_ALL=C sort -u`
+          do
+              # detect and remove files which patch will create
+              lsdiff -s --strip=1 "${patch}" | grep '^+' | awk '{print $2}' | xargs -I % sh -c 'rm -f %'
+              echo "Processing file $patch"
+              patch --batch --silent -p1 -N < "${patch}"
+              if [ $? -eq 0 ]
+              then
+                  echo "<== [S] patch file $patch"
+              else
+                  echo "<== [F] patch file $patch"
+              fi
+          done
+          cp ../patch/${SET_KERNEL_PATCH_VERSION}/defconfig arch/arm/configs/diy_defconfig
+          ## diysh
+          chmod +x ../patch/diy.sh && ../patch/diy.sh "${SET_KERNEL_PATCH_VERSION}"
+
+      - name: 编译内核
+        id: compile
+        run: |
+          cd linux/
+          make olddefconfig
+          # armel（arm 32 位 + 软浮点 EABI）配置校验，不满足直接失败
+          grep -q '^CONFIG_AEABI=y' .config || { echo "错误: armel 需要 CONFIG_AEABI=y"; exit 1; }
+          grep -q '^CONFIG_ARM=y'   .config || { echo "错误: 当前配置不是 32 位 ARM"; exit 1; }
+          sed -i "s/^.*CONFIG_LOCALVERSION_AUTO.*$/# CONFIG_LOCALVERSION_AUTO is not set/" .config
+          sed -i "s/CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION=\"\"/" .config
+          echo -e "$(nproc) thread compile"
+          export LOCALVERSION="${SET_KERNEL_LOCALVERSION}"
+          make include/config/kernel.release
+          echo "kernel release version ==>"
+          cat include/config/kernel.release
+
+          make targz-pkg -j$(nproc)
+          cp *.tar.gz /workdir
+          #make bindeb-pkg -j$(nproc)
+          #cd ..
+          #cp *.deb /workdir
+          echo "status=success" >> $GITHUB_OUTPUT
+
+      - name: 失败时启动 frpc 调试通道
+        if: failure()
+        uses: a520ass/frpc_action@main
+        with:
+          users: ${{ env.USERS }}
+          authorized_keys: ${{ secrets.AUTHORIZED_KEYS }}
+          host_key: ${{ secrets.HOST_KEY }}
+          config: ${{ secrets.FRPC_SERVER_CONF }}
+
+      - name: 生成 Release 标签与说明
+        id: tag
+        if: steps.compile.outputs.status == 'success' && !cancelled()
+        run: |
+          tag="Linux_Kernel_${COMPILE_STARTINGTIME}"
+          echo "release_tag=${tag}" >> $GITHUB_OUTPUT
+
+          cat > release.txt <<EOF
+          本包为 armel（arm 32 位，软浮点 EABI）内核构建产物
+
+          - 源码地址: ${LINUX_GITURL}
+          - 分支: ${SET_GIT_BRANCH}
+          - 补丁版本: ${SET_KERNEL_PATCH_VERSION}
+          - 本地版本后缀: ${SET_KERNEL_LOCALVERSION}
+          - 工具链: ${CROSS_COMPILE}gcc
+          - 内核版本: $(cat linux/include/config/kernel.release)
+          EOF
+          cat release.txt
+          echo "status=success" >> $GITHUB_OUTPUT
+
+      - name: 创建固件 Release
+        if: steps.tag.outputs.status == 'success' && !cancelled()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${{ steps.tag.outputs.release_tag }}"
+          title="Linux Kernel build: ${{ steps.tag.outputs.release_tag }}"
+          # 先创建 tag，再基于 tag 创建 Release 并上传固件
+          gh api "repos/${{ github.repository }}/git/refs" \
+          --method POST \
+          --field ref="refs/tags/$tag" \
+          --field sha="$GITHUB_SHA" || true
+          gh release create "$tag" \
+          --title "$title" \
+          --notes-file release.txt \
+          "/workdir/*"
+#（注：内容由AI生成）
