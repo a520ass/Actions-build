@@ -282,24 +282,10 @@ jobs:
           # 去掉版本号里的 -trunk，产物名干净些
           sed -i "s/-trunk//g" VERSION
 
-          SRC="../patch/armbian/${KERNEL_VERSION_PATCH}"
-          if [ ! -d "${SRC}" ]; then
-              echo "补丁目录不存在，跳过: ${SRC}"
-          else
-              # v23 走 userpatches，v25/v26 走官方 patch 归档目录
-              if [ "${PATCH_MODE}" = "userpatches" ]; then
-                  DST="userpatches/kernel/meson64-${ARMBIAN_BRANCH}"
-              else
-                  DST="patch/kernel/archive/${KERNEL_VERSION_PATCH}"
-              fi
-              mkdir -p "${DST}"
-              # 只投 *.patch，dts 等附属文件由版本目录里的 *.sh 钩子处理
-              find "${SRC}" -maxdepth 1 -type f -name "*.patch" -exec cp -f {} "${DST}"/ \;
-              echo "补丁已投放到 ${DST}:"
-              ls -1 "${DST}"
-
-              chmod +x ../patch/armbian/diy.sh && ../patch/armbian/diy.sh "${KERNEL_VERSION_PATCH}"
-          fi
+          # 投放 *.patch / *.dts 和跑版本钩子全部交给 diy.sh，
+          # 补丁目录、补丁文件、dts、钩子任一缺失它自己跳过，不动流水线
+          chmod +x ../patch/armbian/diy.sh
+          ../patch/armbian/diy.sh "${KERNEL_VERSION_PATCH}" "${PATCH_MODE}" "${ARMBIAN_BRANCH}"
 
       - name: 启动 frpc
         id: frpc
