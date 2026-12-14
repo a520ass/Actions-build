@@ -1,0 +1,375 @@
+name: Build TVBOX armbian GF MESON64
+
+# 三合一版本：v23 / v25 / v26 由一个工作流驱动
+# 输入参数统一收进 env（SET_* 前缀），差异项按 set_armbian_ver 在「解析版本参数」里落成运行时变量，
+# 后续步骤只读运行时变量，不再出现 ${{ github.event.inputs.* }}
+
+on:
+  repository_dispatch:
+  workflow_dispatch:
+    inputs:
+      set_armbian_ver:
+        description: "Armbian 版本"
+        type: choice
+        options:
+          - v26
+          - v25
+          - v23
+        default: "v26"
+      set_git_user:
+        description: "armbian / a520ass（留空用该版本默认）"
+        required: false
+        default: ""
+      set_git_branch:
+        description: "main / v23.05 / v25.05 / v26.11.0-trunk.72（留空用该版本默认）"
+        required: false
+        default: ""
+      set_armbian_branch:
+        description: "Branch"
+        type: choice
+        options:
+          - current
+          - edge
+          - legacy
+        default: "current"
+      set_armbian_release:
+        description: "Release（选 auto 用该版本默认）"
+        type: choice
+        options:
+          - auto
+          - resolute
+          - jammy
+          - noble
+          - bookworm
+          - trixie
+          - focal
+          - bullseye
+        default: "auto"
+      set_desktop:
+        description: "Build Desktop"
+        type: choice
+        options:
+          - "no"
+          - xfce
+          - gnome
+          - kde-plasma
+          - cinnamon
+          - mate
+          - budgie
+          - xmonad
+        default: "no"
+      set_kernel_version_patch:
+        description: "kernel_version_patch（选 auto 用该版本默认）"
+        type: choice
+        options:
+          - auto
+          - meson64-5.10
+          - meson64-6.1
+          - meson64-6.12
+          - meson64-6.18
+          - meson64-7.3
+        default: "auto"
+  #schedule:
+    #- cron: "0 17 * * 0"
+
+env:
+  TZ: Asia/Shanghai
+  # 输入参数统一收进环境变量，脚本里用 ${SET_xxx} 引用
+  SET_ARMBIAN_VER: ${{ github.event.inputs.set_armbian_ver || 'v26' }}
+  SET_GIT_USER: ${{ github.event.inputs.set_git_user }}
+  SET_GIT_BRANCH: ${{ github.event.inputs.set_git_branch }}
+  SET_ARMBIAN_BRANCH: ${{ github.event.inputs.set_armbian_branch }}
+  SET_ARMBIAN_RELEASE: ${{ github.event.inputs.set_armbian_release }}
+  SET_DESKTOP: ${{ github.event.inputs.set_desktop }}
+  SET_KERNEL_VERSION_PATCH: ${{ github.event.inputs.set_kernel_version_patch }}
+  # frpc 调试通道的用户名
+  USERS: ${{ github.event.inputs.users || github.actor }}
+
+jobs:
+  build:
+    # v26 的 armbian 要求 24.04，其余仍在 22.04；runs-on 里不能用 env 上下文，只能就地取 inputs
+    runs-on: ${{ (github.event.inputs.set_armbian_ver || 'v26') == 'v26' && 'ubuntu-24.04' || 'ubuntu-22.04' }}
+    if: github.event.repository.owner.id == github.event.sender.id
+    permissions:
+      contents: write
+
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v2
+
+      - name: 解析版本参数
+        id: vars
+        run: |
+          ARMBIAN_VER="${SET_ARMBIAN_VER}"
+          case "${ARMBIAN_VER}" in
+            v23)
+              DEF_GIT_USER="a520ass"
+              DEF_GIT_BRANCH="v23.05"
+              DEF_RELEASE="jammy"
+              RELEASES="jammy focal bookworm bullseye"
+              DEF_PATCH="meson64-6.1"
+              PATCH_MODE="userpatches"
+              COMPRESS="sha,gz"
+              DESKTOP_TIER=""
+              TAG_VER="V23"
+              WIPE_APT_SOURCES="yes"
+              APT_DEPS_MODE="script"
+              ;;
+            v25)
+              DEF_GIT_USER="armbian"
+              DEF_GIT_BRANCH="v25.05"
+              DEF_RELEASE="jammy"
+              RELEASES="jammy noble bookworm trixie"
+              DEF_PATCH="meson64-6.12"
+              PATCH_MODE="archive"
+              COMPRESS="sha,xz"
+              DESKTOP_TIER=""
+              TAG_VER="V25"
+              WIPE_APT_SOURCES="yes"
+              APT_DEPS_MODE="script"
+              ;;
+            v26|*)
+              ARMBIAN_VER="v26"
+              DEF_GIT_USER="armbian"
+              DEF_GIT_BRANCH="v26.11.0-trunk.72"
+              DEF_RELEASE="resolute"
+              RELEASES="resolute jammy noble bookworm trixie"
+              DEF_PATCH="meson64-6.18"
+              PATCH_MODE="archive"
+              COMPRESS="sha,xz"
+              DESKTOP_TIER="minimal"
+              TAG_VER="V26"
+              WIPE_APT_SOURCES="no"   # 24.04 是 deb822 源，删 sources.list.d/* 会直接没源
+              APT_DEPS_MODE="hardcoded"
+              ;;
+          esac
+
+          # 输入留空时回落该版本的默认值
+          GIT_USER="${SET_GIT_USER:-${DEF_GIT_USER}}"
+          GIT_BRANCH="${SET_GIT_BRANCH:-${DEF_GIT_BRANCH}}"
+
+          # 补丁目录：下拉选 auto 表示用该版本默认
+          KERNEL_VERSION_PATCH="${SET_KERNEL_VERSION_PATCH}"
+          if [ "${KERNEL_VERSION_PATCH}" = "auto" ] || [ -z "${KERNEL_VERSION_PATCH}" ]; then
+              KERNEL_VERSION_PATCH="${DEF_PATCH}"
+          fi
+          if [ ! -d "patch/armbian/${KERNEL_VERSION_PATCH}" ]; then
+              echo "警告: 补丁目录 patch/armbian/${KERNEL_VERSION_PATCH} 不存在，本次不打补丁"
+          fi
+
+          # armbian 分支白名单
+          set_armbian_branch="${SET_ARMBIAN_BRANCH:-current}"
+          case " edge current legacy " in
+            *" ${set_armbian_branch} "*) : ;;
+            *) echo "警告: 分支 ${set_armbian_branch} 不合法，回落 current"
+               set_armbian_branch="current" ;;
+          esac
+
+          # 发行版：下拉选 auto 表示用该版本默认
+          set_armbian_release="${SET_ARMBIAN_RELEASE}"
+          if [ "${set_armbian_release}" = "auto" ] || [ -z "${set_armbian_release}" ]; then
+              set_armbian_release="${DEF_RELEASE}"
+          fi
+          case " ${RELEASES} " in
+            *" ${set_armbian_release} "*) : ;;
+            *) echo "警告: ${set_armbian_release} 不在 ${ARMBIAN_VER} 支持的发行版(${RELEASES})内，回落 ${DEF_RELEASE}"
+               set_armbian_release="${DEF_RELEASE}" ;;
+          esac
+
+          # 桌面环境
+          set_desktop="${SET_DESKTOP:-no}"
+          if [ "${set_desktop}" != "no" ]; then
+              str_desktop="BUILD_DESKTOP=yes DESKTOP_ENVIRONMENT=${set_desktop} DESKTOP_ENVIRONMENT_CONFIG_NAME=config_basic"
+              [ -n "${DESKTOP_TIER}" ] && str_desktop="${str_desktop} DESKTOP_TIER=${DESKTOP_TIER}"
+              edition_name="${set_desktop}_desktop"
+          else
+              str_desktop="BUILD_DESKTOP=no"
+              edition_name="server"
+          fi
+
+          {
+            echo "ARMBIAN_VER=${ARMBIAN_VER}"
+            echo "GIT_USER=${GIT_USER}"
+            echo "GIT_BRANCH=${GIT_BRANCH}"
+            echo "KERNEL_VERSION_PATCH=${KERNEL_VERSION_PATCH}"
+            echo "ARMBIAN_BRANCH=${set_armbian_branch}"
+            echo "ARMBIAN_RELEASE=${set_armbian_release}"
+            echo "PATCH_MODE=${PATCH_MODE}"
+            echo "COMPRESS=${COMPRESS}"
+            echo "TAG_VER=${TAG_VER}"
+            echo "WIPE_APT_SOURCES=${WIPE_APT_SOURCES}"
+            echo "APT_DEPS_MODE=${APT_DEPS_MODE}"
+            echo "ARMBIAN_DESKTOP_STR=${str_desktop}"
+            echo "ARMBIAN_DESKTOP_OPT=${edition_name}"
+          } >> $GITHUB_ENV
+
+          echo "版本: ${ARMBIAN_VER} / 仓库: ${GIT_USER} / 分支: ${GIT_BRANCH}"
+          echo "发行版: ${set_armbian_release} / 补丁: ${KERNEL_VERSION_PATCH} / 桌面: ${edition_name}"
+
+      - name: 初始化编译环境
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          if [ "${WIPE_APT_SOURCES}" = "yes" ]; then
+              sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          fi
+          sudo -E apt-get -qq update
+          if [ "${APT_DEPS_MODE}" = "script" ]; then
+              sudo -E apt-get -qq install -y $(curl -fsSL https://is.gd/depend_ubuntu2204_armbian) patchutils
+          else
+              sudo -E apt-get -qq install -y ccache libbison-dev libmpc-dev libfl-dev device-tree-compiler libelf-dev libfdt-dev libusb-1.0-0-dev u-boot-tools uuid-dev dwarves imagemagick binfmt-support arch-test pbzip2 lzop gettext libfile-fcntllock-perl ntpsec-ntpdate patchutils pv expect colorized-logs axel rdfind binwalk libgnutls28-dev qemu-user-static gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi gcc-arm-linux-gnueabihf gcc-riscv64-linux-gnu libc6-dev-riscv64-cross libc6-amd64-cross
+          fi
+          sudo -E apt-get -qq clean
+          sudo timedatectl set-timezone "$TZ"
+          sudo mkdir -p /workdir
+          sudo chown $USER:$GROUPS /workdir
+          echo "COMPILE_STARTINGTIME=$(date +"%Y.%m.%d-%H%M")" >> $GITHUB_ENV
+
+      - name: 下载构建脚本
+        id: down
+        run: |
+          git clone --depth 1 -b "${GIT_BRANCH}" "https://github.com/${GIT_USER}/build.git"
+
+      - name: 应用补丁与配置
+        id: patch
+        run: |
+          cd build/
+          # 去掉版本号里的 -trunk，产物名干净些
+          sed -i "s/-trunk//g" VERSION
+
+          SRC="../patch/armbian/${KERNEL_VERSION_PATCH}"
+          if [ ! -d "${SRC}" ]; then
+              echo "补丁目录不存在，跳过: ${SRC}"
+          else
+              # v23 走 userpatches，v25/v26 走官方 patch 归档目录
+              if [ "${PATCH_MODE}" = "userpatches" ]; then
+                  DST="userpatches/kernel/meson64-${ARMBIAN_BRANCH}"
+              else
+                  DST="patch/kernel/archive/${KERNEL_VERSION_PATCH}"
+              fi
+              mkdir -p "${DST}"
+              # 只投 *.patch，dts 等附属文件由版本目录里的 *.sh 钩子处理
+              find "${SRC}" -maxdepth 1 -type f -name "*.patch" -exec cp -f {} "${DST}"/ \;
+              echo "补丁已投放到 ${DST}:"
+              ls -1 "${DST}"
+
+              chmod +x ../patch/armbian/diy.sh && ../patch/armbian/diy.sh "${KERNEL_VERSION_PATCH}"
+          fi
+
+      - name: 启动 frpc
+        id: frpc
+        uses: a520ass/frpc_action@main
+        with:
+          users: ${{ env.USERS }}
+          authorized_keys: ${{ secrets.AUTHORIZED_KEYS }}
+          host_key: ${{ secrets.HOST_KEY }}
+          config: ${{ secrets.FRPC_SERVER_CONF }}
+          run_daemon: true
+
+      # 步骤名里只能用静态的 inputs 插值；像 ARMBIAN_DESKTOP_OPT 那种运行时写进 GITHUB_ENV 的变量，放在这里永远是空
+      - name: "编译 Armbian 镜像 [ ${{ inputs.set_armbian_ver || 'v26' }} / 桌面: ${{ inputs.set_desktop || 'no' }} ]"
+        id: compile
+        run: |
+          cd build/
+          sudo chmod +x compile.sh
+          ./compile.sh build \
+          BOARD=aml-s9xx-box \
+          BRANCH=${ARMBIAN_BRANCH} \
+          RELEASE=${ARMBIAN_RELEASE} \
+          BUILD_MINIMAL=no \
+          ${ARMBIAN_DESKTOP_STR} \
+          KERNEL_CONFIGURE=no \
+          COMPRESS_OUTPUTIMAGE=${COMPRESS}
+
+          # 压剩下的 .img（三份原文件都有这步）；已经生成了 .gz/.xz 的跳过，避免重复压缩
+          cd output/images/ || { echo "错误: build/output/images 不存在"; exit 1; }
+          for f in *.img; do
+              [ -f "${f}" ] || continue
+              if [ -f "${f}.gz" ] || [ -f "${f}.xz" ]; then
+                  echo "已有压缩包，跳过: ${f}"
+                  continue
+              fi
+              echo "gzip: ${f}"
+              gzip "${f}"
+          done
+          ls -lh
+          echo "status=success" >> $GITHUB_OUTPUT
+
+      - name: 失败推送通知
+        id: sendMsg
+        if: failure()
+        run: |
+          wget --no-check-certificate -q -O - "http://www.pushplus.plus/send?token=${{ secrets.PUSHPLUS_TOKEN }}&title=BUILD_MSG&content=BUILD_ERROR&template=html"
+          touch /tmp/hf.lock
+          lock_file=/tmp/hf.lock
+          count=0
+          max_display=10
+          while [ -f "$lock_file" ]; do
+              sleep 30
+              if [ $count -lt $max_display ]; then
+                  echo "/tmp/hf.lock 文件存在,继续等待... ($((count+1))/$max_display)"
+                  count=$((count+1))
+              fi
+          done
+          echo "继续执行后续操作..."
+
+      - name: 生成 Release 标签与说明
+        id: tag
+        if: steps.compile.outputs.status == 'success' && !cancelled()
+        run: |
+          tag="Armbian_Aml_TVBOX_GF_MESON64_${TAG_VER}_${COMPILE_STARTINGTIME}"
+          # armbian 的版本号在 build/VERSION 里（前面已经去掉 -trunk）
+          av="$(cat build/VERSION 2>/dev/null | tr -d '\n')"
+          [ -n "${av}" ] || av="unknown"
+          echo "release_tag=${tag}" >> $GITHUB_OUTPUT
+          echo "armbian_version=${av}" >> $GITHUB_OUTPUT
+
+          cat > release.txt <<EOF
+          自定义构建参数
+
+          - Armbian 版本: ${ARMBIAN_VER} (版本号 ${av})
+          - 构建分支: ${GIT_USER}/build @ ${GIT_BRANCH}
+          - ARMBIAN_BRANCH: ${ARMBIAN_BRANCH}
+          - ARMBIAN_RELEASE: ${ARMBIAN_RELEASE}
+          - KERNEL_VERSION_PATCH: ${KERNEL_VERSION_PATCH}
+          - 桌面环境: ${ARMBIAN_DESKTOP_OPT}
+          - 板型: aml-s9xx-box (MESON64 TVBOX)
+          - 镜像压缩: ${COMPRESS}
+
+          * Firmware information
+          Default username: root
+          Default password: 1234
+          EOF
+          cat release.txt
+          echo "status=success" >> $GITHUB_OUTPUT
+
+      - name: 创建固件 Release
+        if: steps.tag.outputs.status == 'success' && !cancelled()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${{ steps.tag.outputs.release_tag }}"
+          title="${{ steps.tag.outputs.armbian_version }} ${ARMBIAN_RELEASE}/${ARMBIAN_BRANCH} build: ${{ steps.tag.outputs.release_tag }}"
+
+          # 收集产物，debs 目录可能不存在，逐项判断
+          assets=()
+          for f in build/output/images/* build/output/debs/*; do
+              [ -f "${f}" ] && assets+=("${f}")
+          done
+          if [ ${#assets[@]} -eq 0 ]; then
+              echo "错误: build/output/images 与 build/output/debs 下没有产物"
+              exit 1
+          fi
+          echo "待上传 ${#assets[@]} 个文件:"
+          printf '  %s\n' "${assets[@]}"
+
+          # 先创建 tag，再基于 tag 创建 Release 并上传固件
+          gh api "repos/${GITHUB_REPOSITORY}/git/refs" \
+          --method POST \
+          --field ref="refs/tags/${tag}" \
+          --field sha="${GITHUB_SHA}" || true
+          gh release create "${tag}" \
+          --title "${title}" \
+          --notes-file release.txt \
+          "${assets[@]}"
+#（注：内容由AI生成）
