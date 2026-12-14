@@ -85,13 +85,25 @@ jobs:
         id: patch
         run: |
           cd linux/
-          
+          # 打补丁、装 defconfig、跑版本钩子全部交给 diy.sh；
+          # 补丁目录或目录内文件不存在时会自动跳过，不影响后续编译
+          chmod +x ../patch/diy.sh && ../patch/diy.sh "${SET_KERNEL_PATCH_VERSION}"
 
       - name: 编译内核
         id: compile
         run: |
           cd linux/
-          make olddefconfig
+          # 配置来源：优先用补丁目录带的 diy_defconfig，其次用源码树自带的 .config
+          if [ -f "arch/${ARCH}/configs/diy_defconfig" ]; then
+              echo "使用补丁目录提供的 diy_defconfig"
+              make diy_defconfig
+          elif [ -f .config ]; then
+              echo "补丁目录未提供 defconfig，沿用源码树自带 .config"
+              make olddefconfig
+          else
+              echo "错误: 补丁目录没有 defconfig，源码树也没有 .config，无法生成配置"
+              exit 1
+          fi
           sed -i "s/^.*CONFIG_LOCALVERSION_AUTO.*$/# CONFIG_LOCALVERSION_AUTO is not set/" .config
           sed -i "s/CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION=\"\"/" .config
           echo -e "$(nproc) thread compile"
@@ -102,9 +114,6 @@ jobs:
 
           make targz-pkg -j$(nproc)
           cp *.tar.gz /workdir
-          #make bindeb-pkg -j$(nproc)
-          #cd ..
-          #cp *.deb /workdir
           echo "status=success" >> $GITHUB_OUTPUT
 
       - name: 失败时启动 frpc 调试通道
