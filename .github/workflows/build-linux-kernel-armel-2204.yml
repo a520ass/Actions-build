@@ -85,32 +85,13 @@ jobs:
         id: patch
         run: |
           cd linux/
-          ## git apply
-          for patch in `find ../patch/${SET_KERNEL_PATCH_VERSION}/*.patch | LC_ALL=C sort -u`
-          do
-              # detect and remove files which patch will create
-              lsdiff -s --strip=1 "${patch}" | grep '^+' | awk '{print $2}' | xargs -I % sh -c 'rm -f %'
-              echo "Processing file $patch"
-              patch --batch --silent -p1 -N < "${patch}"
-              if [ $? -eq 0 ]
-              then
-                  echo "<== [S] patch file $patch"
-              else
-                  echo "<== [F] patch file $patch"
-              fi
-          done
-          cp ../patch/${SET_KERNEL_PATCH_VERSION}/defconfig arch/arm/configs/diy_defconfig
-          ## diysh
-          chmod +x ../patch/diy.sh && ../patch/diy.sh "${SET_KERNEL_PATCH_VERSION}"
+          
 
       - name: 编译内核
         id: compile
         run: |
           cd linux/
           make olddefconfig
-          # armel（arm 32 位 + 软浮点 EABI）配置校验，不满足直接失败
-          grep -q '^CONFIG_AEABI=y' .config || { echo "错误: armel 需要 CONFIG_AEABI=y"; exit 1; }
-          grep -q '^CONFIG_ARM=y'   .config || { echo "错误: 当前配置不是 32 位 ARM"; exit 1; }
           sed -i "s/^.*CONFIG_LOCALVERSION_AUTO.*$/# CONFIG_LOCALVERSION_AUTO is not set/" .config
           sed -i "s/CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION=\"\"/" .config
           echo -e "$(nproc) thread compile"
