@@ -21,7 +21,7 @@ on:
         required: false
         default: ""
       set_git_branch:
-        description: "main / v23.05 / v25.05 / v26.11.0-trunk.72（留空用该版本默认）"
+        description: "main / v23.05 / v25.05 / v26.11（留空用该版本默认）"
         required: false
         default: ""
       set_armbian_branch:
@@ -45,6 +45,18 @@ on:
           - focal
           - bullseye
         default: "auto"
+      set_kernel_version_patch:
+        description: "kernel_version_patch（选 auto 用该版本默认）"
+        type: choice
+        options:
+          - auto
+          - meson64-5.10
+          - meson64-6.1
+          - meson64-6.6
+          - meson64-6.12
+          - meson64-6.18
+          - meson64-7.3
+        default: "auto"
       set_desktop:
         description: "Build Desktop"
         type: choice
@@ -58,17 +70,7 @@ on:
           - budgie
           - xmonad
         default: "no"
-      set_kernel_version_patch:
-        description: "kernel_version_patch（选 auto 用该版本默认）"
-        type: choice
-        options:
-          - auto
-          - meson64-5.10
-          - meson64-6.1
-          - meson64-6.12
-          - meson64-6.18
-          - meson64-7.3
-        default: "auto"
+
   #schedule:
     #- cron: "0 17 * * 0"
 
@@ -84,6 +86,8 @@ env:
   SET_KERNEL_VERSION_PATCH: ${{ github.event.inputs.set_kernel_version_patch }}
   # frpc 调试通道的用户名
   USERS: ${{ github.event.inputs.users || github.actor }}
+  # 极简依赖之外的临时补包，空格分隔，一般留空
+  APT_EXTRA_DEPS: ""
 
 jobs:
   build:
@@ -113,7 +117,6 @@ jobs:
               DESKTOP_TIER=""
               TAG_VER="V23"
               WIPE_APT_SOURCES="yes"
-              APT_DEPS_MODE="script"
               ;;
             v25)
               DEF_GIT_USER="armbian"
@@ -126,12 +129,11 @@ jobs:
               DESKTOP_TIER=""
               TAG_VER="V25"
               WIPE_APT_SOURCES="yes"
-              APT_DEPS_MODE="script"
               ;;
             v26|*)
               ARMBIAN_VER="v26"
               DEF_GIT_USER="armbian"
-              DEF_GIT_BRANCH="v26.11.0-trunk.72"
+              DEF_GIT_BRANCH="v26.11"
               DEF_RELEASE="resolute"
               RELEASES="resolute jammy noble bookworm trixie"
               DEF_PATCH="meson64-6.18"
@@ -140,7 +142,6 @@ jobs:
               DESKTOP_TIER="minimal"
               TAG_VER="V26"
               WIPE_APT_SOURCES="no"   # 24.04 是 deb822 源，删 sources.list.d/* 会直接没源
-              APT_DEPS_MODE="hardcoded"
               ;;
           esac
 
@@ -198,7 +199,6 @@ jobs:
             echo "COMPRESS=${COMPRESS}"
             echo "TAG_VER=${TAG_VER}"
             echo "WIPE_APT_SOURCES=${WIPE_APT_SOURCES}"
-            echo "APT_DEPS_MODE=${APT_DEPS_MODE}"
             echo "ARMBIAN_DESKTOP_STR=${str_desktop}"
             echo "ARMBIAN_DESKTOP_OPT=${edition_name}"
           } >> $GITHUB_ENV
@@ -214,11 +214,18 @@ jobs:
               sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet /usr/local/lib/android /opt/ghc
           fi
           sudo -E apt-get -qq update
-          if [ "${APT_DEPS_MODE}" = "script" ]; then
-              sudo -E apt-get -qq install -y $(curl -fsSL https://is.gd/depend_ubuntu2204_armbian) patchutils
-          else
-              sudo -E apt-get -qq install -y ccache libbison-dev libmpc-dev libfl-dev device-tree-compiler libelf-dev libfdt-dev libusb-1.0-0-dev u-boot-tools uuid-dev dwarves imagemagick binfmt-support arch-test pbzip2 lzop gettext libfile-fcntllock-perl ntpsec-ntpdate patchutils pv expect colorized-logs axel rdfind binwalk libgnutls28-dev qemu-user-static gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi gcc-arm-linux-gnueabihf gcc-riscv64-linux-gnu libc6-dev-riscv64-cross libc6-amd64-cross
-          fi
+          # 极简依赖：armbian 的 compile.sh 启动时会自己 apt 安装 host_dependencies
+          # （见 lib/functions/host/prepare-host.sh），这里只装「armbian 不会替我们装、
+          #  而工作流步骤 / 自己的补丁脚本要用」的包：
+          #   patchutils - diy.sh 里的 lsdiff，补丁步骤在 compile.sh 之前跑，必须自己装
+          #   git        - 检出仓库、clone 构建脚本
+          #   curl wget  - 下载 / 失败通知
+          #   gnupg      - 导入 armbian 密钥（prepare_host_basic 会检查）
+          #   ca-certificates - 上面几个的 HTTPS 依赖
+          # 需要临时补包，直接改 APT_EXTRA_DEPS
+          deps_min="patchutils git curl wget gnupg ca-certificates"
+          echo "安装极简依赖: ${deps_min} ${APT_EXTRA_DEPS}"
+          sudo -E apt-get -qq install -y ${deps_min} ${APT_EXTRA_DEPS}
           sudo -E apt-get -qq clean
           sudo timedatectl set-timezone "$TZ"
           sudo mkdir -p /workdir
@@ -372,4 +379,4 @@ jobs:
           --title "${title}" \
           --notes-file release.txt \
           "${assets[@]}"
-#（注：内容由AI生成）
+
