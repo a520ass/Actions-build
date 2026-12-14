@@ -89,7 +89,7 @@ jobs:
           cd linux/
           # 打补丁、装 defconfig、跑版本钩子全部交给 diy.sh；
           # 补丁目录或目录内文件不存在时会自动跳过，不影响后续编译
-          chmod +x ../patch/diy.sh && ../patch/diy.sh "${SET_KERNEL_PATCH_VERSION}"
+          chmod +x ../patch/linux/diy.sh && ../patch/linux/diy.sh "${SET_KERNEL_PATCH_VERSION}"
 
       - name: 编译内核
         id: compile
