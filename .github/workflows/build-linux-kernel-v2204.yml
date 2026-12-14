@@ -1,4 +1,3 @@
-
 name: Build Linux Kernel Arm64 Use 2204
 
 on:
@@ -6,19 +5,19 @@ on:
   workflow_dispatch:
     inputs:
       set_git_repo:
-        description: "repo"
+        description: "内核源码仓库（owner/repo，填 linux 表示 kernel.org 稳定版）"
         required: true
         default: "msm89x7-mainline/linux"
       set_git_branch:
-        description: "branch"
+        description: "源码分支"
         required: true
         default: "msm89x7/6.19.5"
       set_kernel_patch_version:
-        description: "kernel_patch_version"
+        description: "补丁目录名（对应 patch/<名称>/）"
         required: true
         default: "msm8937-6.19"
       set_kernel_localversion:
-        description: "kernel_localversion"
+        description: "内核本地版本后缀"
         required: true
         default: "-msm8937"
   #schedule:
@@ -26,17 +25,29 @@ on:
 
 env:
   TZ: Asia/Shanghai
+  ARCH: arm64
+  CROSS_COMPILE: aarch64-linux-gnu-
+  SET_GIT_REPO: ${{ github.event.inputs.set_git_repo }}
+  SET_GIT_BRANCH: ${{ github.event.inputs.set_git_branch }}
+  SET_KERNEL_PATCH_VERSION: ${{ github.event.inputs.set_kernel_patch_version }}
+  SET_KERNEL_LOCALVERSION: ${{ github.event.inputs.set_kernel_localversion }}
+  # frpc 调试通道的用户名
+  USERS: ${{ github.event.inputs.users || github.actor }}
+  # 如需固定用 gcc-10 编译，取消下面这行的注释（对应 apt 里装的 gcc-10-aarch64-linux-gnu）
+  # CC: aarch64-linux-gnu-gcc-10
 
 jobs:
   build:
     runs-on: ubuntu-22.04
     if: github.event.repository.owner.id == github.event.sender.id
+    permissions:
+      contents: write
 
     steps:
-      - name: Checkout
+      - name: 检出仓库代码
         uses: actions/checkout@v2
 
-      - name: Initialization environment
+      - name: 初始化编译环境
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -50,24 +61,34 @@ jobs:
           sudo chown $USER:$GROUPS /workdir
           echo "COMPILE_STARTINGTIME=$(date +"%Y.%m.%d-%H%M")" >> $GITHUB_ENV
 
-          set_git_url="https://github.com/${{ github.event.inputs.set_git_repo }}.git"
-          set_git_repo="${{ github.event.inputs.set_git_repo }}"
-          if  [[ "linux" = "${set_git_repo}" ]]; then
+          set_git_url="https://github.com/${SET_GIT_REPO}.git"
+          if  [[ "linux" = "${SET_GIT_REPO}" ]]; then
               set_git_url="https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git"
           fi
           echo "LINUX_GITURL=${set_git_url}" >> $GITHUB_ENV
+          echo "源码仓库: ${SET_GIT_REPO} -> ${set_git_url}"
+          echo "分支: ${SET_GIT_BRANCH}"
+          echo "补丁目录: ${SET_KERNEL_PATCH_VERSION}"
+          echo "本地版本后缀: ${SET_KERNEL_LOCALVERSION}"
 
-      - name: Download source code
+      - name: 检查交叉工具链
+        run: |
+          echo "ARCH=${ARCH}"
+          echo "CROSS_COMPILE=${CROSS_COMPILE}"
+          ${CROSS_COMPILE}gcc -v
+          ${CROSS_COMPILE}gcc -dumpmachine
+
+      - name: 下载内核源码
         id: down
         run: |
-          git clone --depth 1 -b ${{ github.event.inputs.set_git_branch }} ${{ env.LINUX_GITURL }} linux
+          git clone --depth 1 -b "${SET_GIT_BRANCH}" "${LINUX_GITURL}" linux
 
-      - name: Patch kernel
+      - name: 应用内核补丁与配置
         id: patch
         run: |
           cd linux/
-          ## git apply 
-          for patch in `find ../patch/${{ github.event.inputs.set_kernel_patch_version }}/*.patch | LC_ALL=C sort -u`
+          ## git apply
+          for patch in `find ../patch/${SET_KERNEL_PATCH_VERSION}/*.patch | LC_ALL=C sort -u`
           do
               # detect and remove files which patch will create
               lsdiff -s --strip=1 "${patch}" | grep '^+' | awk '{print $2}' | xargs -I % sh -c 'rm -f %'
@@ -80,51 +101,72 @@ jobs:
                   echo "<== [F] patch file $patch"
               fi
           done
-          cp ../patch/${{ github.event.inputs.set_kernel_patch_version }}/defconfig arch/arm64/configs/diy_defconfig
+          cp ../patch/${SET_KERNEL_PATCH_VERSION}/defconfig arch/arm64/configs/diy_defconfig
           ## diysh
-          chmod +x ../patch/diy.sh && ../patch/diy.sh ${{ github.event.inputs.set_kernel_patch_version }}
+          chmod +x ../patch/diy.sh && ../patch/diy.sh "${SET_KERNEL_PATCH_VERSION}"
 
-      - name: Compile
+      - name: 编译内核
         id: compile
         run: |
           cd linux/
-          export CROSS_COMPILE=aarch64-linux-gnu-
-          export ARCH=arm64
           make diy_defconfig
-          echo -e "$(nproc) thread compile"
           sed -i "s/^.*CONFIG_LOCALVERSION_AUTO.*$/# CONFIG_LOCALVERSION_AUTO is not set/" .config
           sed -i "s/CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION=\"\"/" .config
-          export LOCALVERSION=${{ github.event.inputs.set_kernel_localversion }}
+          echo -e "$(nproc) thread compile"
+          export LOCALVERSION="${SET_KERNEL_LOCALVERSION}"
           make include/config/kernel.release
           echo "kernel release version ==>"
           cat include/config/kernel.release
 
           make targz-pkg -j$(nproc)
           cp *.tar.gz /workdir
-          #make bindeb-pkg -j$(nproc)
-          #cd ..
-          #cp *.deb /workdir
-          echo "::set-output name=status::success"
+          echo "status=success" >> $GITHUB_OUTPUT
 
-      - name: start frpc
+      - name: 失败时启动 frpc 调试通道
         if: failure()
         uses: a520ass/frpc_action@main
         with:
-          users: ${{ inputs.users || github.actor }}
+          users: ${{ env.USERS }}
           authorized_keys: ${{ secrets.AUTHORIZED_KEYS }}
           host_key: ${{ secrets.HOST_KEY }}
           config: ${{ secrets.FRPC_SERVER_CONF }}
 
-      - name: Upload image to Release
-        uses: ncipollo/release-action@main
+      - name: 生成 Release 标签与说明
+        id: tag
         if: steps.compile.outputs.status == 'success' && !cancelled()
-        with:
-          tag: Linux_Kernel_${{ env.COMPILE_STARTINGTIME }}
-          artifacts: /workdir/*
-          allowUpdates: true
-          token: ${{ secrets.GH_TOKEN }}
-          body: |
-            This is Linux Kernel ${{ env.LINUX_GITURL }}
-            git_branch: ${{ github.event.inputs.set_git_branch }}
-            kernel_patch_version: ${{ github.event.inputs.set_kernel_patch_version }}
-            kernel_localversion: ${{ github.event.inputs.set_kernel_localversion }}
+        run: |
+          tag="Linux_Kernel_${COMPILE_STARTINGTIME}"
+          kv="$(cat linux/include/config/kernel.release)"
+          [ -n "${kv}" ] || { echo "错误: 读不到内核版本号 linux/include/config/kernel.release"; exit 1; }
+          echo "release_tag=${tag}" >> $GITHUB_OUTPUT
+          echo "kernel_version=${kv}" >> $GITHUB_OUTPUT
+
+          cat > release.txt <<EOF
+          本包为 arm64（aarch64）内核构建产物
+
+          - 源码地址: ${LINUX_GITURL}
+          - 分支: ${SET_GIT_BRANCH}
+          - 补丁版本: ${SET_KERNEL_PATCH_VERSION}
+          - 本地版本后缀: ${SET_KERNEL_LOCALVERSION}
+          - 工具链: ${CROSS_COMPILE}gcc $(${CROSS_COMPILE}gcc -dumpversion)
+          - 内核版本: ${kv}
+          EOF
+          cat release.txt
+          echo "status=success" >> $GITHUB_OUTPUT
+
+      - name: 创建固件 Release
+        if: steps.tag.outputs.status == 'success' && !cancelled()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${{ steps.tag.outputs.release_tag }}"
+          title="${{ steps.tag.outputs.kernel_version }} build: ${{ steps.tag.outputs.release_tag }}"
+          # 先创建 tag，再基于 tag 创建 Release 并上传固件
+          gh api "repos/${{ github.repository }}/git/refs" \
+          --method POST \
+          --field ref="refs/tags/$tag" \
+          --field sha="$GITHUB_SHA" || true
+          gh release create "$tag" \
+          --title "$title" \
+          --notes-file release.txt \
+          "/workdir/*"
