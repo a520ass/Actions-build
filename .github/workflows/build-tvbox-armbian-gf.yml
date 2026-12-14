@@ -70,6 +70,10 @@ on:
           - budgie
           - xmonad
         default: "no"
+      set_kernel_tag:
+        description: "锁定内核具体版本，如 6.18.55（留空=跟随分支最新；也可填 branch:linux-6.18.y / commit:<sha>）"
+        required: false
+        default: ""
 
   #schedule:
     #- cron: "0 17 * * 0"
@@ -84,6 +88,7 @@ env:
   SET_ARMBIAN_RELEASE: ${{ github.event.inputs.set_armbian_release }}
   SET_DESKTOP: ${{ github.event.inputs.set_desktop }}
   SET_KERNEL_VERSION_PATCH: ${{ github.event.inputs.set_kernel_version_patch }}
+  SET_KERNEL_TAG: ${{ github.event.inputs.set_kernel_tag }}
   # frpc 调试通道的用户名
   USERS: ${{ github.event.inputs.users || github.actor }}
   # 极简依赖之外的临时补包，空格分隔，一般留空
@@ -177,6 +182,37 @@ jobs:
                set_armbian_release="${DEF_RELEASE}" ;;
           esac
 
+          # 内核具体版本（KERNELBRANCH）：armbian 认 branch:/tag:/commit:/head 四种形式，
+          # 留空时走默认 branch:linux-<major.minor>.y（跟随该分支最新）
+          kernel_branch_arg=""
+          kernel_tag=""
+          set_kernel_tag="$(echo "${SET_KERNEL_TAG}" | tr -d '[:space:]')"
+          if [ -n "${set_kernel_tag}" ]; then
+              case "${set_kernel_tag}" in
+                  branch:*|tag:*|commit:*|head)
+                      kernel_branch_arg="KERNELBRANCH=${set_kernel_tag}"
+                      kernel_tag="${set_kernel_tag#*:}"
+                      ;;
+                  *)
+                      # 只填数字（可带 v 前缀）就按 tag 处理
+                      kernel_tag="v${set_kernel_tag#v}"
+                      kernel_branch_arg="KERNELBRANCH=tag:${kernel_tag}"
+                      ;;
+              esac
+
+              # 补丁目录名带 major.minor，锁的版本必须落在这个线上，否则官方补丁套不上
+              patch_mm="${KERNEL_VERSION_PATCH#meson64-}"
+              tag_mm="$(echo "${kernel_tag#v}" | grep -oE '^[0-9]+\.[0-9]+')"
+              if [ -n "${tag_mm}" ] && [ "${tag_mm}" != "${patch_mm}" ]; then
+                  echo "错误: 内核版本 ${kernel_tag} 是 ${tag_mm}.x，与补丁目录 ${KERNEL_VERSION_PATCH} (${patch_mm}.x) 不一致"
+                  echo "      请把 kernel_version_patch 一起改成 meson64-${tag_mm}，或换一个 ${patch_mm}.x 的版本号"
+                  exit 1
+              fi
+              echo "锁定内核版本: ${kernel_branch_arg}"
+          else
+              echo "内核版本: 跟随 ${KERNEL_VERSION_PATCH} 对应分支最新"
+          fi
+
           # 桌面环境
           set_desktop="${SET_DESKTOP:-no}"
           if [ "${set_desktop}" != "no" ]; then
@@ -193,6 +229,8 @@ jobs:
             echo "GIT_USER=${GIT_USER}"
             echo "GIT_BRANCH=${GIT_BRANCH}"
             echo "KERNEL_VERSION_PATCH=${KERNEL_VERSION_PATCH}"
+            echo "KERNEL_BRANCH_ARG=${kernel_branch_arg}"
+            echo "KERNEL_TAG=${kernel_tag}"
             echo "ARMBIAN_BRANCH=${set_armbian_branch}"
             echo "ARMBIAN_RELEASE=${set_armbian_release}"
             echo "PATCH_MODE=${PATCH_MODE}"
@@ -274,12 +312,13 @@ jobs:
           run_daemon: true
 
       # 步骤名里只能用静态的 inputs 插值；像 ARMBIAN_DESKTOP_OPT 那种运行时写进 GITHUB_ENV 的变量，放在这里永远是空
-      - name: "编译 Armbian 镜像 [ ${{ inputs.set_armbian_ver || 'v26' }} / 桌面: ${{ inputs.set_desktop || 'no' }} ]"
+      - name: "编译 Armbian 镜像 [ ${{ inputs.set_armbian_ver || 'v26' }} / 桌面: ${{ inputs.set_desktop || 'no' }} / 内核: ${{ inputs.set_kernel_tag || 'latest' }} ]"
         id: compile
         run: |
           cd build/
           sudo chmod +x compile.sh
           ./compile.sh build \
+          ${KERNEL_BRANCH_ARG} \
           BOARD=aml-s9xx-box \
           BRANCH=${ARMBIAN_BRANCH} \
           RELEASE=${ARMBIAN_RELEASE} \
@@ -339,6 +378,7 @@ jobs:
           - ARMBIAN_BRANCH: ${ARMBIAN_BRANCH}
           - ARMBIAN_RELEASE: ${ARMBIAN_RELEASE}
           - KERNEL_VERSION_PATCH: ${KERNEL_VERSION_PATCH}
+          - 内核版本: ${KERNEL_TAG:-跟随分支最新}
           - 桌面环境: ${ARMBIAN_DESKTOP_OPT}
           - 板型: aml-s9xx-box (MESON64 TVBOX)
           - 镜像压缩: ${COMPRESS}
