@@ -3,8 +3,8 @@
 # diy.sh —— 打补丁 / 装 defconfig / 跑钩子的统一入口
 #
 # 用法（必须在内核源码根目录执行）：
-#     ../patch/diy.sh <补丁目录名>
-# 例：cd linux && ../patch/diy.sh msm8937-6.19
+#     ../patch/linux/diy.sh <补丁目录名>
+# 例：cd linux && ../patch/linux/diy.sh msm8937-6.19
 #
 # 依次完成三件事，任何一步缺少对应文件都会自动跳过，不会报错：
 #   1. 打补丁      patch/<名称>/*.patch   —— 没有就跳过
