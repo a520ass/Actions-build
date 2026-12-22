@@ -260,13 +260,19 @@ jobs:
             mkdir -p "$work"
             tar -xzf "$pkg" -C "$work"
 
-            # 定位解压后的顶层目录（targz-pkg 产物为单一顶层目录）
-            root=$(find "$work" -mindepth 1 -maxdepth 1 -type d | head -n1)
-            if [ -z "$root" ]; then
-              echo "错误: ${pkg} 解压后未找到顶层目录"
+            # 定位 boot/lib 所在的根目录。此 fork 的 targz-pkg 为平铺结构
+            # （顶层直接是 boot/ lib/）；同时兼容带单一顶层目录的情况。
+            if [ -d "$work/boot" ] || [ -d "$work/lib" ]; then
+              root="$work"                       # 平铺结构：根目录就是 $work
+            else
+              root=$(find "$work" -mindepth 1 -maxdepth 1 -type d | head -n1)
+            fi
+            if [ -z "$root" ] || [ ! -d "$root" ]; then
+              echo "错误: ${pkg} 解压后未找到 boot/lib 根目录"
+              echo "包内顶层内容:"; ls -1 "$work"
               exit 1
             fi
-            echo "顶层目录: $(basename "$root")"
+            echo "根目录: ${root#/tmp/repack/}"
 
             # 1) boot: 删除 vmlinux*，只保留 vmlinuz*（System.map/config/dtbs 保留）
             if [ -d "$root/boot" ]; then
@@ -287,9 +293,15 @@ jobs:
             fi
 
             # 3) 重新压缩，覆盖原包（后续 Release 上传的就是处理后的包）
-            topname=$(basename "$root")
             rm -f "$pkg"
-            tar -czf "$pkg" -C "$work" "$topname"
+            if [ "$root" = "$work" ]; then
+              # 平铺结构：显式打包 $work 下的顶层条目（避免 ./ 前缀）
+              top_entries=$(cd "$work" && ls -1)
+              tar -czf "$pkg" -C "$work" $top_entries
+            else
+              # 单一顶层目录：保留该顶层目录名
+              tar -czf "$pkg" -C "$work" "$(basename "$root")"
+            fi
             echo "已重新压缩: ${pkg} ($(du -h "$pkg" | cut -f1))"
           done
           echo "status=success" >> $GITHUB_OUTPUT
