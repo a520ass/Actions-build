@@ -1,0 +1,252 @@
+name: Build ARM U-Boot
+
+on:
+  repository_dispatch:
+  workflow_dispatch:
+    inputs:
+      set_git_repo:
+        description: "U-Boot 源码仓库（owner/repo）"
+        required: true
+        default: "a520ass/u-boot"
+      set_git_branch:
+        description: "源码分支"
+        required: true
+        default: "2ndstage-v2026.10"
+      set_boards:
+        description: "机型 defconfig 名，逗号分隔可多选（如 zx279128s_gm630,zx279128s_f673av9a，带不带 _defconfig 都行）"
+        required: true
+        default: "zx279128s_gm630,zx279128s_f673av9a"
+      set_arch:
+        description: "目标架构"
+        required: true
+        type: choice
+        default: "arm"
+        options:
+          - arm
+          - arm64
+      set_cross_compile:
+        description: "工具链前缀（arm 用 arm-linux-gnueabi- 或 arm-linux-gnueabihf-，arm64 用 aarch64-linux-gnu-）"
+        required: true
+        default: "arm-linux-gnueabi-"
+      set_load_addr:
+        description: "uImage 加载/入口地址（留空则只出原生 bin，不出 uImage）"
+        required: false
+        default: ""
+
+env:
+  TZ: Asia/Shanghai
+  # repository_dispatch 没有 inputs，统一用 || 兜默认值
+  SET_GIT_REPO: ${{ github.event.inputs.set_git_repo || 'a520ass/u-boot' }}
+  SET_GIT_BRANCH: ${{ github.event.inputs.set_git_branch || '2ndstage-v2026.10' }}
+  SET_BOARDS: ${{ github.event.inputs.set_boards || 'zx279128s_gm630,zx279128s_f673av9a' }}
+  ARCH: ${{ github.event.inputs.set_arch || 'arm' }}
+  CROSS_COMPILE: ${{ github.event.inputs.set_cross_compile || 'arm-linux-gnueabi-' }}
+  LOAD_ADDR: ${{ github.event.inputs.set_load_addr || '' }}
+  MAX_KB: ${{ github.event.inputs.set_max_size_kb || '' }}
+  SET_JOBS: ${{ github.event.inputs.set_jobs || '' }}
+  SET_RELEASE_TAG: ${{ github.event.inputs.set_release_tag || '' }}
+  # frpc 调试通道的用户名
+  USERS: ${{ github.event.inputs.users || github.actor }}
+
+concurrency:
+  group: build-arm-uboot-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SET_GIT_REPO }}
+          ref: ${{ env.SET_GIT_BRANCH }}
+          # 固件名要带 git describe，tag 必须拉全
+          fetch-depth: 0
+
+      - name: 初始化编译环境
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+
+          # 按工具链前缀只装对应的交叉编译器，其他前缀视为自带
+          case "${CROSS_COMPILE}" in
+            arm-linux-gnueabi-*)   XPKG="gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi" ;;
+            arm-linux-gnueabihf-*) XPKG="gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf" ;;
+            aarch64-linux-gnu-*)   XPKG="gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu" ;;
+            *)                     XPKG="" ;;
+          esac
+
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo -E apt-get -qq update
+          sudo -E apt-get -qq install -y \
+            build-essential bison flex bc libssl-dev libgnutls28-dev device-tree-compiler \
+            python3-setuptools python3-pyelftools swig ${XPKG}
+          sudo -E apt-get -qq autoremove --purge
+          sudo -E apt-get -qq clean
+          sudo timedatectl set-timezone "$TZ"
+          sudo mkdir -p /workdir
+          sudo chown -R "$USER" /workdir
+          echo "COMPILE_STARTINGTIME=$(date +"%Y.%m.%d-%H%M")" >> "$GITHUB_ENV"
+
+          echo "源码仓库: ${SET_GIT_REPO}"
+          echo "分支: ${SET_GIT_BRANCH}"
+          echo "机型: ${SET_BOARDS}"
+          echo "架构: ${ARCH}"
+          echo "工具链: ${CROSS_COMPILE}"
+          echo "交叉编译器包: ${XPKG:-（未自动安装，假定环境自带）}"
+
+      - name: 检查交叉工具链
+        run: |
+          set -euo pipefail
+          echo "ARCH=${ARCH}"
+          echo "CROSS_COMPILE=${CROSS_COMPILE}"
+          ${CROSS_COMPILE}gcc -v 2>&1 | tail -3
+          ${CROSS_COMPILE}gcc -dumpmachine
+
+      - name: 编译
+        id: compile
+        run: |
+          set -euo pipefail
+
+          [ -f Makefile ] && grep -q '^VERSION' Makefile || {
+            echo "::error::当前目录不像 U-Boot 源码树"; exit 1; }
+
+          JOBS="${SET_JOBS:-$(nproc)}"
+          VER="$(git describe --tags --always --dirty 2>/dev/null || echo unknown)"
+          DIST=/workdir/dist
+          mkdir -p "$DIST"
+
+          # O= 构建要求源树干净；mrproper 只删编译产物
+          make -s mrproper || true
+
+          IFS=',' read -r -a boards <<< "${SET_BOARDS}"
+          built=()
+          for raw in "${boards[@]}"; do
+            b="$(echo "$raw" | tr -d '[:space:]')"
+            [ -n "$b" ] || continue
+            b="${b%_defconfig}"          # 带不带 _defconfig 都接受
+
+            if [ ! -f "configs/${b}_defconfig" ]; then
+              echo "::error::没有 configs/${b}_defconfig"
+              exit 1
+            fi
+
+            obj="out/$b"
+            echo "===== [$b] defconfig ====="
+            make -s O="$obj" "${b}_defconfig"
+            echo "===== [$b] build (-j${JOBS}) ====="
+            make -s O="$obj" -j"$JOBS" ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}"
+
+            for f in u-boot.bin u-boot-dtb.bin u-boot.img u-boot.itb u-boot.srec u-boot.elf; do
+              if [ -f "$obj/$f" ]; then cp "$obj/$f" "$DIST/${b}-${f}"; fi
+            done
+            for sub in spl tpl; do
+              if [ -f "$obj/$sub/u-boot-${sub}.bin" ]; then
+                cp "$obj/$sub/u-boot-${sub}.bin" "$DIST/${b}-u-boot-${sub}.bin"
+              fi
+            done
+
+            # 给了加载地址才打 uImage（通用工程不知道各板的分区/加载方式）
+            if [ -n "${LOAD_ADDR}" ] && [ -x "$obj/tools/mkimage" ] && [ -f "$obj/u-boot.bin" ]; then
+              "$obj/tools/mkimage" -A "${ARCH}" -O linux -T kernel -C none \
+                -a "${LOAD_ADDR}" -e "${LOAD_ADDR}" \
+                -n "$(echo "${b} U-Boot ${VER}" | cut -c1-32)" \
+                -d "$obj/u-boot.bin" "$DIST/${b}-u-boot.uimage"
+            fi
+
+            if [ -n "${MAX_KB}" ] && [ -f "$obj/u-boot.bin" ]; then
+              sz=$(( $(stat -c%s "$obj/u-boot.bin") / 1024 ))
+              if [ "$sz" -gt "${MAX_KB}" ]; then
+                echo "::error::${b} u-boot.bin = ${sz} KiB，超过上限 ${MAX_KB} KiB"
+                exit 1
+              fi
+            fi
+
+            built+=("${b}|$(stat -c%s "$obj/u-boot.bin" 2>/dev/null || echo 0)")
+          done
+
+          [ "${#built[@]}" -gt 0 ] || { echo "::error::没有解析到任何机型"; exit 1; }
+
+          (cd "$DIST" && md5sum ./* > md5sum.txt)
+
+          echo
+          echo "===== 产物汇总 ====="
+          printf '%-32s %10s\n' "defconfig" "u-boot.bin"
+          for row in "${built[@]}"; do
+            IFS='|' read -r b s <<< "$row"
+            printf '%-32s %10s\n' "$b" "$s"
+          done
+          ls -l "$DIST"
+
+          echo "status=success" >> "$GITHUB_OUTPUT"
+
+      - name: 失败时启动 frpc 调试通道
+        if: failure()
+        uses: a520ass/frpc_action@main
+        with:
+          users: ${{ env.USERS }}
+          authorized_keys: ${{ secrets.AUTHORIZED_KEYS }}
+          host_key: ${{ secrets.HOST_KEY }}
+          config: ${{ secrets.FRPC_SERVER_CONF }}
+
+      - name: 生成 Release 标签与说明
+        id: tag
+        if: steps.compile.outputs.status == 'success' && !cancelled()
+        run: |
+          set -euo pipefail
+          if [ -n "${SET_RELEASE_TAG}" ]; then
+            tag="${SET_RELEASE_TAG}"
+          else
+            tag="UBoot_${COMPILE_STARTINGTIME}"
+          fi
+          echo "release_tag=${tag}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "U-Boot 构建产物"
+            echo
+            echo "- 源码地址: https://github.com/${SET_GIT_REPO}"
+            echo "- 分支: ${SET_GIT_BRANCH}"
+            echo "- 提交: ${GITHUB_SHA}"
+            echo "- 版本: $(git describe --tags --always)"
+            echo "- 机型: ${SET_BOARDS}"
+            echo "- 架构: ${ARCH}"
+            echo "- 工具链: ${CROSS_COMPILE}gcc"
+            echo "- uImage 地址: ${LOAD_ADDR:-（未打包 uImage）}"
+            echo
+            echo "## 产物"
+            echo
+            echo "文件名格式为 \`<defconfig>-<原始文件名>\`，多机型不会互相覆盖。"
+            echo
+            echo "| 文件 | 说明 |"
+            echo "|---|---|"
+            echo "| \`<board>-u-boot.bin\` | 主镜像，绝大多数板子的刷写目标 |"
+            echo "| \`<board>-u-boot-dtb.bin\` | 带内嵌设备树（CONFIG_OF_SEPARATE 时才有） |"
+            echo "| \`<board>-u-boot.itb\` | FIT 封装（用 FIT 的板子） |"
+            echo "| \`<board>-u-boot-spl.bin\` / \`-tpl.bin\` | SPL / TPL 阶段 |"
+            echo "| \`<board>-u-boot.uimage\` | 仅在 set_load_addr 填写时生成 |"
+            echo "| \`md5sum.txt\` | 校验和 |"
+          } > /workdir/dist/release.txt
+          cat /workdir/dist/release.txt
+          echo "status=success" >> "$GITHUB_OUTPUT"
+
+      - name: 创建 Release
+        if: steps.tag.outputs.status == 'success' && !cancelled()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.tag.outputs.release_tag }}"
+          gh api "repos/${{ github.repository }}/git/refs" \
+            --method POST \
+            --field ref="refs/tags/$tag" \
+            --field sha="$GITHUB_SHA" || true
+          gh release create "$tag" \
+            --title "U-Boot build: $tag" \
+            --notes-file /workdir/dist/release.txt \
+            $(find /workdir/dist -maxdepth 1 -type f | sort)
+#（注：内容由AI生成）
