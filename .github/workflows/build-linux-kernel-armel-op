@@ -1,0 +1,241 @@
+name: Build Linux Kernel Armel Use OpenWrt Toolchain
+
+on:
+  repository_dispatch:
+  workflow_dispatch:
+    inputs:
+      set_git_repo:
+        description: "内核源码仓库（owner/repo，填 linux 表示 kernel.org 稳定版）"
+        required: true
+        default: "a520ass/linux-ufi"
+      set_git_branch:
+        description: "源码分支"
+        required: true
+        default: "zx279128s-6.18"
+      set_kernel_patch_version:
+        description: "补丁目录名（对应 patch/<名称>/）"
+        required: true
+        default: "zx279128s-6.18"
+      set_kernel_localversion:
+        description: "内核本地版本后缀"
+        required: true
+        default: "-zx279128s"
+      set_toolchain:
+        description: "OpenWrt buildcache 名称（对应 release tag：buildcache-<此值>），从 a520ass/Actions-OpenWrt 下载 staging_dir.tar.gz"
+        required: true
+        default: "zte-zx279128s-gm630.config"
+      set_toolchain_prefix:
+        description: "工具链前缀（一般无需改）"
+        required: false
+        default: "arm-openwrt-linux-muslgnueabi-"
+      set_toolchain_kcflags:
+        description: "传给内核的 KCFLAGS（复刻 OpenWrt target 参数，默认 -fno-caller-saves）"
+        required: false
+        default: "-fno-caller-saves"
+  #schedule:
+    #- cron: "0 17 * * 0"
+
+env:
+  TZ: Asia/Shanghai
+  ARCH: arm
+  SET_GIT_REPO: ${{ github.event.inputs.set_git_repo || github.event.client_payload.set_git_repo || 'a520ass/linux-ufi' }}
+  SET_GIT_BRANCH: ${{ github.event.inputs.set_git_branch || github.event.client_payload.set_git_branch || 'zx279128s-6.18' }}
+  SET_KERNEL_PATCH_VERSION: ${{ github.event.inputs.set_kernel_patch_version || github.event.client_payload.set_kernel_patch_version || 'zx279128s-6.18' }}
+  SET_KERNEL_LOCALVERSION: ${{ github.event.inputs.set_kernel_localversion || github.event.client_payload.set_kernel_localversion || '-zx279128s' }}
+  SET_TOOLCHAIN: ${{ github.event.inputs.set_toolchain || github.event.client_payload.set_toolchain || 'zte-zx279128s-gm630.config' }}
+  TOOLCHAIN_REPO: a520ass/Actions-OpenWrt
+  SET_TOOLCHAIN_PREFIX: ${{ github.event.inputs.set_toolchain_prefix || github.event.client_payload.set_toolchain_prefix || 'arm-openwrt-linux-muslgnueabi-' }}
+  SET_TOOLCHAIN_KCFLAGS: ${{ github.event.inputs.set_toolchain_kcflags || github.event.client_payload.set_toolchain_kcflags || '-fno-caller-saves' }}
+  # frpc 调试通道的用户名
+  USERS: ${{ github.event.inputs.users || github.actor }}
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    if: github.event.repository.owner.id == github.event.sender.id
+    permissions:
+      contents: write
+
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v2
+
+      - name: 初始化编译环境
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          # 只装内核编译必需的主机构建工具；交叉编译器改用 OpenWrt 工具链，不再安装系统自带 ARM 工具链
+          sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo -E apt-get -qq update
+          sudo -E apt-get -qq install -y curl wget bison flex pkg-config libncurses-dev libssl-dev bc unzip git \
+            fakeroot simg2img img2simg devscripts debhelper libelf-dev xz-utils zstd
+          sudo -E apt-get -qq autoremove --purge
+          sudo -E apt-get -qq clean
+          sudo timedatectl set-timezone "$TZ"
+          sudo mkdir -p /workdir
+          sudo chown $USER:$GROUPS /workdir
+          echo "COMPILE_STARTINGTIME=$(date +"%Y.%m.%d-%H%M")" >> $GITHUB_ENV
+
+          set_git_url="https://github.com/${SET_GIT_REPO}.git"
+          if  [[ "linux" = "${SET_GIT_REPO}" ]]; then
+              set_git_url="https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git"
+          fi
+          echo "LINUX_GITURL=${set_git_url}" >> $GITHUB_ENV
+          echo "源码仓库: ${SET_GIT_REPO} -> ${set_git_url}"
+          echo "分支: ${SET_GIT_BRANCH}"
+          echo "补丁目录: ${SET_KERNEL_PATCH_VERSION}"
+          echo "本地版本后缀: ${SET_KERNEL_LOCALVERSION}"
+          echo "工具链 buildcache: ${SET_TOOLCHAIN}"
+          echo "工具链 release: https://github.com/${TOOLCHAIN_REPO}/releases/tag/buildcache-${SET_TOOLCHAIN}"
+          echo "工具链前缀: ${SET_TOOLCHAIN_PREFIX}"
+          echo "KCFLAGS: ${SET_TOOLCHAIN_KCFLAGS}"
+
+      - name: 下载并部署 OpenWrt 交叉工具链
+        run: |
+          set -e
+          if [ -z "${SET_TOOLCHAIN}" ]; then
+            echo "错误: 未设置 set_toolchain，请提供 buildcache 名称（如 zte-zx279128s-gm630.config）"
+            exit 1
+          fi
+
+          # 由 buildcache 名称拼出 release 资产直链：buildcache-<name>/staging_dir.tar.gz
+          TOOLCHAIN_URL="https://github.com/${TOOLCHAIN_REPO}/releases/download/buildcache-${SET_TOOLCHAIN}/staging_dir.tar.gz"
+          echo "工具链下载地址: ${TOOLCHAIN_URL}"
+
+          mkdir -p /workdir/owrt-toolchain
+          echo "下载 staging_dir.tar.gz ..."
+          curl -fL --retry 3 -o /workdir/owrt-toolchain.tar.gz "${TOOLCHAIN_URL}"
+          ls -lh /workdir/owrt-toolchain.tar.gz
+
+          echo "解压工具链 ..."
+          tar -xzf /workdir/owrt-toolchain.tar.gz -C /workdir/owrt-toolchain
+
+          # 自动探测 gcc 所在位置，兼容 tarball 是否带 staging_dir/ 前缀
+          GCC_BIN=$(find /workdir/owrt-toolchain -type f -name "${SET_TOOLCHAIN_PREFIX}gcc" | head -n1)
+          if [ -z "${GCC_BIN}" ]; then
+            GCC_BIN=$(find /workdir/owrt-toolchain -type l -name "${SET_TOOLCHAIN_PREFIX}gcc" | head -n1)
+          fi
+          if [ -z "${GCC_BIN}" ]; then
+            echo "错误: 解压后未找到 ${SET_TOOLCHAIN_PREFIX}gcc，请检查 tarball 结构"
+            find /workdir/owrt-toolchain -maxdepth 5 -type f -name "*gcc*" | head -20
+            exit 1
+          fi
+
+          BIN_DIR=$(dirname "$(readlink -f "${GCC_BIN}")")
+          # CROSS_COMPILE 用绝对路径前缀，make 可直接调用
+          echo "CROSS_COMPILE=${BIN_DIR}/${SET_TOOLCHAIN_PREFIX}" >> $GITHUB_ENV
+
+          # STAGING_DIR: OpenWrt gcc wrapper 需要它定位 sysroot；从路径里向上找 staging_dir
+          STAGING_DIR=$(echo "${BIN_DIR}" | sed -n 's#\(.*/staging_dir\)/.*#\1#p')
+          if [ -z "${STAGING_DIR}" ]; then
+            # 包里没有 staging_dir 层级时，取 toolchain 根目录的上一级作为 STAGING_DIR
+            STAGING_DIR=$(dirname "$(dirname "${BIN_DIR}")")
+          fi
+          echo "STAGING_DIR=${STAGING_DIR}" >> $GITHUB_ENV
+
+          echo "探测结果:"
+          echo "  gcc      = ${BIN_DIR}/${SET_TOOLCHAIN_PREFIX}gcc"
+          echo "  BIN_DIR  = ${BIN_DIR}"
+          echo "  STAGING_DIR = ${STAGING_DIR}"
+
+      - name: 检查交叉工具链
+        run: |
+          echo "ARCH=${ARCH}"
+          echo "CROSS_COMPILE=${CROSS_COMPILE}"
+          echo "STAGING_DIR=${STAGING_DIR}"
+          ${CROSS_COMPILE}gcc -v
+          echo "--- dumpmachine ---"
+          ${CROSS_COMPILE}gcc -dumpmachine
+
+      - name: 下载内核源码
+        id: down
+        run: |
+          git clone --depth 1 -b "${SET_GIT_BRANCH}" "${LINUX_GITURL}" linux
+
+      - name: 应用内核补丁与配置
+        id: patch
+        run: |
+          cd linux/
+          # 打补丁、装 defconfig、跑版本钩子全部交给 diy.sh；
+          # 补丁目录或目录内文件不存在时会自动跳过，不影响后续编译
+          chmod +x ../patch/linux/diy.sh && ../patch/linux/diy.sh "${SET_KERNEL_PATCH_VERSION}"
+
+      - name: 编译内核
+        id: compile
+        run: |
+          cd linux/
+          # 配置来源：优先用补丁目录带的 diy_defconfig，其次用源码树自带的 .config
+          if [ -f "arch/${ARCH}/configs/diy_defconfig" ]; then
+              echo "使用补丁目录提供的 diy_defconfig"
+              make diy_defconfig
+          elif [ -f .config ]; then
+              echo "补丁目录未提供 defconfig，沿用源码树自带 .config"
+              make olddefconfig
+          else
+              echo "错误: 补丁目录没有 defconfig，源码树也没有 .config，无法生成配置"
+              exit 1
+          fi
+          sed -i "s/^.*CONFIG_LOCALVERSION_AUTO.*$/# CONFIG_LOCALVERSION_AUTO is not set/" .config
+          sed -i "s/CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION=\"\"/" .config
+          echo -e "$(nproc) thread compile"
+          export LOCALVERSION="${SET_KERNEL_LOCALVERSION}"
+          export STAGING_DIR="${STAGING_DIR}"
+          make include/config/kernel.release
+          echo "kernel release version ==>"
+          cat include/config/kernel.release
+
+          # 使用 OpenWrt 工具链编译，注入 KCFLAGS 复刻 OpenWrt target 参数
+          make ARCH=${ARCH} CROSS_COMPILE="${CROSS_COMPILE}" KCFLAGS="${SET_TOOLCHAIN_KCFLAGS}" targz-pkg -j$(nproc)
+          cp *.tar.gz /workdir
+          echo "status=success" >> $GITHUB_OUTPUT
+
+      - name: 失败时启动 frpc 调试通道
+        if: failure()
+        uses: a520ass/frpc_action@main
+        with:
+          users: ${{ env.USERS }}
+          authorized_keys: ${{ secrets.AUTHORIZED_KEYS }}
+          host_key: ${{ secrets.HOST_KEY }}
+          config: ${{ secrets.FRPC_SERVER_CONF }}
+
+      - name: 生成 Release 标签与说明
+        id: tag
+        if: steps.compile.outputs.status == 'success' && !cancelled()
+        run: |
+          tag="Linux_Kernel_${COMPILE_STARTINGTIME}"
+          kv="$(cat linux/include/config/kernel.release)"
+          [ -n "${kv}" ] || { echo "错误: 读不到内核版本号 linux/include/config/kernel.release"; exit 1; }
+          echo "release_tag=${tag}" >> $GITHUB_OUTPUT
+          echo "kernel_version=${kv}" >> $GITHUB_OUTPUT
+
+          TC_VER="$(${CROSS_COMPILE}gcc -dumpversion 2>/dev/null || echo unknown)"
+          cat > release.txt <<EOF
+          本包为 armel（arm 32 位）内核构建产物，交叉编译使用 OpenWrt 工具链
+
+          - 源码地址: ${LINUX_GITURL}
+          - 分支: ${SET_GIT_BRANCH}
+          - 补丁版本: ${SET_KERNEL_PATCH_VERSION}
+          - 本地版本后缀: ${SET_KERNEL_LOCALVERSION}
+          - 交叉工具链: ${CROSS_COMPILE}gcc (GCC ${TC_VER}, OpenWrt)
+          - KCFLAGS: ${SET_TOOLCHAIN_KCFLAGS}
+          - 内核版本: ${kv}
+          EOF
+          cat release.txt
+          echo "status=success" >> $GITHUB_OUTPUT
+
+      - name: 创建固件 Release
+        if: steps.tag.outputs.status == 'success' && !cancelled()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${{ steps.tag.outputs.release_tag }}"
+          title="${{ steps.tag.outputs.kernel_version }} build: ${{ steps.tag.outputs.release_tag }}"
+          # 先创建 tag，再基于 tag 创建 Release 并上传固件
+          gh api "repos/${{ github.repository }}/git/refs" \
+          --method POST \
+          --field ref="refs/tags/$tag" \
+          --field sha="$GITHUB_SHA" || true
+          gh release create "$tag" \
+          --title "$title" \
+          --notes-file release.txt \
+          "/workdir/*"
