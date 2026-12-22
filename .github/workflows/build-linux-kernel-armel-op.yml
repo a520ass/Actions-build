@@ -21,11 +21,15 @@ on:
         required: true
         default: "-zx279128s"
       set_toolchain:
-        description: "OpenWrt buildcache 名称（对应 release tag：buildcache-<此值>），从 a520ass/Actions-OpenWrt 下载 staging_dir.tar.gz"
-        required: true
+        description: "OpenWrt buildcache 名称（对应 release tag：buildcache-<此值>）；若填了 set_toolchain_url 则忽略此项"
+        required: false
         default: "zte-zx279128s-gm630.config"
+      set_toolchain_url:
+        description: "【可选，优先】工具链 tarball 直链，兼容 OpenWrt 官方 openwrt-toolchain-*_gcc-*_musl.Linux-x86_64.tar.zst（也支持 .tar.xz/.tar.gz/.tar.bz2/.tar）；填了就不再走 buildcache"
+        required: false
+        default: ""
       set_toolchain_prefix:
-        description: "工具链前缀（一般无需改）"
+        description: "工具链前缀；填 auto 或留空则从 tarball 自动探测（默认 arm-openwrt-linux-muslgnueabi-）"
         required: false
         default: "arm-openwrt-linux-muslgnueabi-"
       set_toolchain_kcflags:
@@ -43,6 +47,7 @@ env:
   SET_KERNEL_PATCH_VERSION: ${{ github.event.inputs.set_kernel_patch_version || github.event.client_payload.set_kernel_patch_version || 'zx279128s-6.18' }}
   SET_KERNEL_LOCALVERSION: ${{ github.event.inputs.set_kernel_localversion || github.event.client_payload.set_kernel_localversion || '-zx279128s' }}
   SET_TOOLCHAIN: ${{ github.event.inputs.set_toolchain || github.event.client_payload.set_toolchain || 'zte-zx279128s-gm630.config' }}
+  SET_TOOLCHAIN_URL: ${{ github.event.inputs.set_toolchain_url || github.event.client_payload.set_toolchain_url || '' }}
   TOOLCHAIN_REPO: a520ass/Actions-OpenWrt
   SET_TOOLCHAIN_PREFIX: ${{ github.event.inputs.set_toolchain_prefix || github.event.client_payload.set_toolchain_prefix || 'arm-openwrt-linux-muslgnueabi-' }}
   SET_TOOLCHAIN_KCFLAGS: ${{ github.event.inputs.set_toolchain_kcflags || github.event.client_payload.set_toolchain_kcflags || '-fno-caller-saves' }}
@@ -85,57 +90,100 @@ jobs:
           echo "分支: ${SET_GIT_BRANCH}"
           echo "补丁目录: ${SET_KERNEL_PATCH_VERSION}"
           echo "本地版本后缀: ${SET_KERNEL_LOCALVERSION}"
-          echo "工具链 buildcache: ${SET_TOOLCHAIN}"
-          echo "工具链 release: https://github.com/${TOOLCHAIN_REPO}/releases/tag/buildcache-${SET_TOOLCHAIN}"
           echo "工具链前缀: ${SET_TOOLCHAIN_PREFIX}"
+          if [ -n "${SET_TOOLCHAIN_URL}" ]; then
+            echo "工具链模式: 直链 tarball（优先）"
+            echo "工具链直链: ${SET_TOOLCHAIN_URL}"
+          else
+            echo "工具链模式: buildcache release"
+            echo "工具链 buildcache: ${SET_TOOLCHAIN}"
+            echo "工具链 release: https://github.com/${TOOLCHAIN_REPO}/releases/tag/buildcache-${SET_TOOLCHAIN}"
+          fi
           echo "KCFLAGS: ${SET_TOOLCHAIN_KCFLAGS}"
 
       - name: 下载并部署 OpenWrt 交叉工具链
         run: |
           set -e
-          if [ -z "${SET_TOOLCHAIN}" ]; then
-            echo "错误: 未设置 set_toolchain，请提供 buildcache 名称（如 zte-zx279128s-gm630.config）"
-            exit 1
-          fi
+          # 工具链放到 /opt，不落在 /workdir，避免最后 gh release 上传时把目录当成附件
+          rm -rf /opt/owrt-toolchain
+          mkdir -p /opt/owrt-toolchain
 
-          # 由 buildcache 名称拼出 release 资产直链：buildcache-<name>/staging_dir.tar.gz
-          TOOLCHAIN_URL="https://github.com/${TOOLCHAIN_REPO}/releases/download/buildcache-${SET_TOOLCHAIN}/staging_dir.tar.gz"
+          # ---- 模式 A: 直链 tarball（优先），兼容 OpenWrt 官方 openwrt-toolchain-*.tar.zst ----
+          # ---- 模式 B: 由 set_toolchain 拼 buildcache release URL（原方式）----
+          if [ -n "${SET_TOOLCHAIN_URL}" ]; then
+            TOOLCHAIN_URL="${SET_TOOLCHAIN_URL}"
+            TARBALL_NAME=$(basename "${SET_TOOLCHAIN_URL}" | sed 's/?.*$//')
+            [ -n "${TARBALL_NAME}" ] || TARBALL_NAME="toolchain.tar"
+            echo "模式: 直链 tarball"
+          else
+            if [ -z "${SET_TOOLCHAIN}" ]; then
+              echo "错误: 未设置 set_toolchain，且未设置 set_toolchain_url"
+              exit 1
+            fi
+            TOOLCHAIN_URL="https://github.com/${TOOLCHAIN_REPO}/releases/download/buildcache-${SET_TOOLCHAIN}/staging_dir.tar.gz"
+            TARBALL_NAME="staging_dir.tar.gz"
+            echo "模式: buildcache release"
+          fi
           echo "工具链下载地址: ${TOOLCHAIN_URL}"
 
-          mkdir -p /workdir/owrt-toolchain
-          echo "下载 staging_dir.tar.gz ..."
-          curl -fL --retry 3 -o /workdir/owrt-toolchain.tar.gz "${TOOLCHAIN_URL}"
-          ls -lh /workdir/owrt-toolchain.tar.gz
+          TARBALL="/tmp/${TARBALL_NAME}"
+          echo "下载工具链 ..."
+          curl -fL --retry 3 -o "${TARBALL}" "${TOOLCHAIN_URL}"
+          ls -lh "${TARBALL}"
 
+          # 按扩展名选择解压方式（覆盖 zst/xz/gz/bz2/裸 tar）
           echo "解压工具链 ..."
-          tar -xzf /workdir/owrt-toolchain.tar.gz -C /workdir/owrt-toolchain
+          case "${TARBALL}" in
+            *.tar.zst|*.tzst) tar --zstd -xf "${TARBALL}" -C /opt/owrt-toolchain ;;
+            *.tar.xz|*.txz)   tar -xJf    "${TARBALL}" -C /opt/owrt-toolchain ;;
+            *.tar.bz2|*.tbz2) tar -xjf    "${TARBALL}" -C /opt/owrt-toolchain ;;
+            *.tar.gz|*.tgz)   tar -xzf    "${TARBALL}" -C /opt/owrt-toolchain ;;
+            *)                tar -xf     "${TARBALL}" -C /opt/owrt-toolchain ;;
+          esac
 
-          # 自动探测 gcc 所在位置，兼容 tarball 是否带 staging_dir/ 前缀
-          GCC_BIN=$(find /workdir/owrt-toolchain -type f -name "${SET_TOOLCHAIN_PREFIX}gcc" | head -n1)
+          # ---- 自动探测 gcc 前缀（auto 或留空时，从 arm 交叉编译器文件名推断）----
+          PREFIX="${SET_TOOLCHAIN_PREFIX}"
+          if [ -z "${PREFIX}" ] || [ "${PREFIX}" = "auto" ]; then
+            GCC_ANY=$(find /opt/owrt-toolchain -type f -name "arm-*-gcc" | head -n1)
+            [ -z "${GCC_ANY}" ] && GCC_ANY=$(find /opt/owrt-toolchain -type l -name "arm-*-gcc" | head -n1)
+            if [ -z "${GCC_ANY}" ]; then
+              echo "错误: 未能从 tarball 自动探测 arm 交叉编译器前缀"
+              find /opt/owrt-toolchain -maxdepth 6 \( -type f -o -type l \) -name "*gcc" | head -20
+              exit 1
+            fi
+            PREFIX=$(basename "${GCC_ANY}" | sed 's/gcc$//')
+            echo "自动探测前缀: ${PREFIX}"
+          fi
+
+          # 定位 gcc 可执行文件
+          GCC_BIN=$(find /opt/owrt-toolchain -type f -name "${PREFIX}gcc" | head -n1)
           if [ -z "${GCC_BIN}" ]; then
-            GCC_BIN=$(find /workdir/owrt-toolchain -type l -name "${SET_TOOLCHAIN_PREFIX}gcc" | head -n1)
+            GCC_BIN=$(find /opt/owrt-toolchain -type l -name "${PREFIX}gcc" | head -n1)
           fi
           if [ -z "${GCC_BIN}" ]; then
-            echo "错误: 解压后未找到 ${SET_TOOLCHAIN_PREFIX}gcc，请检查 tarball 结构"
-            find /workdir/owrt-toolchain -maxdepth 5 -type f -name "*gcc*" | head -20
+            echo "错误: 解压后未找到 ${PREFIX}gcc，请检查 tarball 结构或前缀设置"
+            find /opt/owrt-toolchain -maxdepth 6 \( -type f -o -type l \) -name "*gcc" | head -20
             exit 1
           fi
 
           BIN_DIR=$(dirname "$(readlink -f "${GCC_BIN}")")
+          TOOLCHAIN_ROOT=$(dirname "${BIN_DIR}")
           # CROSS_COMPILE 用绝对路径前缀，make 可直接调用
-          echo "CROSS_COMPILE=${BIN_DIR}/${SET_TOOLCHAIN_PREFIX}" >> $GITHUB_ENV
+          echo "CROSS_COMPILE=${BIN_DIR}/${PREFIX}" >> $GITHUB_ENV
 
-          # STAGING_DIR: OpenWrt gcc wrapper 需要它定位 sysroot；从路径里向上找 staging_dir
+          # STAGING_DIR: OpenWrt gcc wrapper 需要它定位 sysroot
+          #   - buildcache 结构含 staging_dir/ 层 -> 取到 staging_dir
+          #   - OpenWrt 官方 tarball 无 staging_dir 层 -> 取 toolchain-* 根目录（含 bin/lib/sysroot）
           STAGING_DIR=$(echo "${BIN_DIR}" | sed -n 's#\(.*/staging_dir\)/.*#\1#p')
           if [ -z "${STAGING_DIR}" ]; then
-            # 包里没有 staging_dir 层级时，取 toolchain 根目录的上一级作为 STAGING_DIR
-            STAGING_DIR=$(dirname "$(dirname "${BIN_DIR}")")
+            STAGING_DIR="${TOOLCHAIN_ROOT}"
           fi
           echo "STAGING_DIR=${STAGING_DIR}" >> $GITHUB_ENV
 
           echo "探测结果:"
-          echo "  gcc      = ${BIN_DIR}/${SET_TOOLCHAIN_PREFIX}gcc"
-          echo "  BIN_DIR  = ${BIN_DIR}"
+          echo "  gcc         = ${BIN_DIR}/${PREFIX}gcc"
+          echo "  BIN_DIR     = ${BIN_DIR}"
+          echo "  TOOLCHAIN_ROOT = ${TOOLCHAIN_ROOT}"
           echo "  STAGING_DIR = ${STAGING_DIR}"
 
       - name: 检查交叉工具链
@@ -189,6 +237,63 @@ jobs:
           cp *.tar.gz /workdir
           echo "status=success" >> $GITHUB_OUTPUT
 
+      - name: 后处理内核 tar.gz（boot 删 vmlinux 留 vmlinuz，lib 移入 usr）
+        id: repack
+        if: steps.compile.outputs.status == 'success' && !cancelled()
+        run: |
+          set -e
+          cd /workdir
+          shopt -s nullglob
+          pkgs=(*.tar.gz)
+          shopt -u nullglob
+          if [ ${#pkgs[@]} -eq 0 ]; then
+            echo "错误: /workdir 下没有内核 tar.gz 可处理"
+            exit 1
+          fi
+
+          rm -rf /tmp/repack
+          mkdir -p /tmp/repack
+          for pkg in "${pkgs[@]}"; do
+            echo "==== 处理 ${pkg} ===="
+            base="${pkg%.tar.gz}"
+            work="/tmp/repack/${base}"
+            mkdir -p "$work"
+            tar -xzf "$pkg" -C "$work"
+
+            # 定位解压后的顶层目录（targz-pkg 产物为单一顶层目录）
+            root=$(find "$work" -mindepth 1 -maxdepth 1 -type d | head -n1)
+            if [ -z "$root" ]; then
+              echo "错误: ${pkg} 解压后未找到顶层目录"
+              exit 1
+            fi
+            echo "顶层目录: $(basename "$root")"
+
+            # 1) boot: 删除 vmlinux*，只保留 vmlinuz*（System.map/config/dtbs 保留）
+            if [ -d "$root/boot" ]; then
+              echo "boot 处理前:"; ls -1 "$root/boot"
+              rm -f "$root/boot"/vmlinux "$root/boot"/vmlinux-*
+              echo "boot 处理后:"; ls -1 "$root/boot"
+            else
+              echo "警告: 包内未找到 boot 目录"
+            fi
+
+            # 2) 建 usr 目录，把 lib 移动到 usr/lib
+            if [ -d "$root/lib" ]; then
+              mkdir -p "$root/usr"
+              mv "$root/lib" "$root/usr/lib"
+              echo "已将 lib 移动到 usr/lib"
+            else
+              echo "警告: 包内未找到 lib 目录"
+            fi
+
+            # 3) 重新压缩，覆盖原包（后续 Release 上传的就是处理后的包）
+            topname=$(basename "$root")
+            rm -f "$pkg"
+            tar -czf "$pkg" -C "$work" "$topname"
+            echo "已重新压缩: ${pkg} ($(du -h "$pkg" | cut -f1))"
+          done
+          echo "status=success" >> $GITHUB_OUTPUT
+
       - name: 失败时启动 frpc 调试通道
         if: failure()
         uses: a520ass/frpc_action@main
@@ -200,7 +305,7 @@ jobs:
 
       - name: 生成 Release 标签与说明
         id: tag
-        if: steps.compile.outputs.status == 'success' && !cancelled()
+        if: steps.compile.outputs.status == 'success' && steps.repack.outputs.status == 'success' && !cancelled()
         run: |
           tag="Linux_Kernel_${COMPILE_STARTINGTIME}"
           kv="$(cat linux/include/config/kernel.release)"
@@ -235,7 +340,16 @@ jobs:
           --method POST \
           --field ref="refs/tags/$tag" \
           --field sha="$GITHUB_SHA" || true
+          # 只上传内核 tar.gz，绝不让工具链目录/其他文件进入附件（gh 不能上传目录）
+          shopt -s nullglob
+          assets=(/workdir/*.tar.gz)
+          shopt -u nullglob
+          if [ ${#assets[@]} -eq 0 ]; then
+            echo "错误: /workdir 下没有内核 tar.gz 可上传"
+            exit 1
+          fi
+          echo "上传附件: ${assets[*]}"
           gh release create "$tag" \
           --title "$title" \
           --notes-file release.txt \
-          "/workdir/*"
+          "${assets[@]}"
