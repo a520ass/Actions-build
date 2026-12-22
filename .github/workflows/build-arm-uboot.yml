@@ -13,23 +13,22 @@ on:
         required: true
         default: "2ndstage-v2026.10"
       set_boards:
-        description: "机型 defconfig 名，逗号分隔可多选（如 zx279128s_gm630,zx279128s_f673av9a，带不带 _defconfig 都行）"
+        description: "机型 defconfig 名，逗号分隔可多选（带不带 _defconfig 都行）"
         required: true
         default: "zx279128s_gm630,zx279128s_f673av9a"
       set_arch:
         description: "目标架构"
-        required: true
         type: choice
-        default: "arm"
         options:
           - arm
           - arm64
+        default: "arm"
       set_cross_compile:
-        description: "工具链前缀（arm 用 arm-linux-gnueabi- 或 arm-linux-gnueabihf-，arm64 用 aarch64-linux-gnu-）"
+        description: "工具链前缀（arm 用 arm-linux-gnueabi- / arm-linux-gnueabihf-，arm64 用 aarch64-linux-gnu-）"
         required: true
         default: "arm-linux-gnueabi-"
       set_load_addr:
-        description: "uImage 加载/入口地址（留空则只出原生 bin，不出 uImage）"
+        description: "uImage 加载/入口地址，十六进制如 0x40008000（留空则只出原生 bin，不出 uImage）"
         required: false
         default: ""
 
@@ -42,15 +41,13 @@ env:
   ARCH: ${{ github.event.inputs.set_arch || 'arm' }}
   CROSS_COMPILE: ${{ github.event.inputs.set_cross_compile || 'arm-linux-gnueabi-' }}
   LOAD_ADDR: ${{ github.event.inputs.set_load_addr || '' }}
-  MAX_KB: ${{ github.event.inputs.set_max_size_kb || '' }}
-  SET_JOBS: ${{ github.event.inputs.set_jobs || '' }}
-  SET_RELEASE_TAG: ${{ github.event.inputs.set_release_tag || '' }}
   # frpc 调试通道的用户名
   USERS: ${{ github.event.inputs.users || github.actor }}
 
+# 不 cancel-in-progress：不同机型集的 dispatch 共用 github.ref，互相取消会白跑
 concurrency:
   group: build-arm-uboot-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -59,13 +56,8 @@ jobs:
       contents: write
 
     steps:
-      - name: 检出源码
+      - name: 检出仓库代码
         uses: actions/checkout@v4
-        with:
-          repository: ${{ env.SET_GIT_REPO }}
-          ref: ${{ env.SET_GIT_BRANCH }}
-          # 固件名要带 git describe，tag 必须拉全
-          fetch-depth: 0
 
       - name: 初始化编译环境
         env:
@@ -73,7 +65,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          # 按工具链前缀只装对应的交叉编译器，其他前缀视为自带
+          # 按工具链前缀只装对应的交叉编译器，其他前缀视为环境自带
           case "${CROSS_COMPILE}" in
             arm-linux-gnueabi-*)   XPKG="gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi" ;;
             arm-linux-gnueabihf-*) XPKG="gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf" ;;
@@ -108,18 +100,64 @@ jobs:
           ${CROSS_COMPILE}gcc -v 2>&1 | tail -3
           ${CROSS_COMPILE}gcc -dumpmachine
 
+      - name: 下载 U-Boot 源码
+        id: down
+        run: |
+          set -euo pipefail
+          git clone --depth 1 -b "${SET_GIT_BRANCH}" "https://github.com/${SET_GIT_REPO}" uboot
+          cd uboot
+          [ -f Makefile ] || { echo "::error::${SET_GIT_REPO}@${SET_GIT_BRANCH} 根目录没有 Makefile，不像 U-Boot 源码树"; exit 1; }
+          # 记录真实源码提交：GITHUB_SHA 是工作流仓库（Actions-build）的提交，不是 U-Boot 的
+          SHA="$(git rev-parse HEAD)"
+          echo "UBOOT_SHA=${SHA}" >> "$GITHUB_ENV"
+          echo "UBOOT_SHA_SHORT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "U-Boot 提交: ${SHA}"
+
       - name: 编译
         id: compile
         run: |
           set -euo pipefail
+          cd uboot/
 
-          [ -f Makefile ] && grep -q '^VERSION' Makefile || {
-            echo "::error::当前目录不像 U-Boot 源码树"; exit 1; }
+          grep -q '^VERSION' Makefile || { echo "::error::当前目录不像 U-Boot 源码树"; exit 1; }
 
-          JOBS="${SET_JOBS:-$(nproc)}"
-          VER="$(git describe --tags --always --dirty 2>/dev/null || echo unknown)"
+          # ---------- 版本号：取自源码树 Makefile ----------
+          # make ubootversion 就是 Makefile 里 UBOOTVERSION 的权威输出（VERSION.PATCHLEVEL[.SUBLEVEL]EXTRAVERSION）；
+          # 不再用 git describe：clone 是 --depth 1，本地没有 tag，只会拿到 unknown 或裸 sha
+          UBOOT_VER="$(make -s ubootversion 2>/dev/null | tr -d '[:space:]' || true)"
+          if ! printf '%s' "${UBOOT_VER}" | grep -qE '^[0-9]{4}\.[0-9]{2}'; then
+              pick() {
+                  awk -v k="$1" '$0 ~ "^"k"[ \t]*=" { sub(/^[^=]*=[ \t]*/, ""); sub(/[ \t\r]+$/, ""); print; exit }' Makefile
+              }
+              v_main="$(pick VERSION)"; v_patch="$(pick PATCHLEVEL)"
+              v_sub="$(pick SUBLEVEL)"; v_extra="$(pick EXTRAVERSION)"
+              [ -n "${v_main}" ] && [ -n "${v_patch}" ] || { echo "::error::Makefile 里没解析到 VERSION/PATCHLEVEL"; exit 1; }
+              UBOOT_VER="${v_main}.${v_patch}"
+              [ -n "${v_sub}" ] && UBOOT_VER="${UBOOT_VER}.${v_sub}"
+              UBOOT_VER="${UBOOT_VER}${v_extra}"
+          fi
+          echo "UBOOT_VER=${UBOOT_VER}" >> "$GITHUB_ENV"
+          echo "U-Boot 版本: ${UBOOT_VER}（来自 Makefile）"
+
+          # ---------- 参数校验 ----------
+          [ -n "${ARCH}" ] || ARCH="arm"
+          case "${ARCH}" in
+            arm|arm64) : ;;
+            *) echo "::error::ARCH 只支持 arm / arm64，当前 '${ARCH}'"; exit 1 ;;
+          esac
+
+          JOBS="$(nproc)"
+
+          if [ -n "${LOAD_ADDR}" ]; then
+            case "${LOAD_ADDR}" in
+              0x*|0X*) : ;;
+              *) echo "::error::set_load_addr 必须是十六进制地址（如 0x40008000），当前 '${LOAD_ADDR}'"; exit 1 ;;
+            esac
+          fi
+
           DIST=/workdir/dist
           mkdir -p "$DIST"
+          rm -f "$DIST"/* 2>/dev/null || true
 
           # O= 构建要求源树干净；mrproper 只删编译产物
           make -s mrproper || true
@@ -138,11 +176,13 @@ jobs:
 
             obj="out/$b"
             echo "===== [$b] defconfig ====="
-            make -s O="$obj" "${b}_defconfig"
+            # defconfig 也要带 ARCH/CROSS_COMPILE，否则交叉相关的 Kconfig 取值会按宿主架构算
+            make -s O="$obj" ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" "${b}_defconfig"
             echo "===== [$b] build (-j${JOBS}) ====="
             make -s O="$obj" -j"$JOBS" ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}"
 
-            for f in u-boot.bin u-boot-dtb.bin u-boot.img u-boot.itb u-boot.srec u-boot.elf; do
+            for f in u-boot.bin u-boot-dtb.bin u-boot-nodtb.bin u-boot.dtb u-boot.img u-boot.itb \
+                     u-boot-with-spl.bin u-boot.srec u-boot.elf; do
               if [ -f "$obj/$f" ]; then cp "$obj/$f" "$DIST/${b}-${f}"; fi
             done
             for sub in spl tpl; do
@@ -155,19 +195,27 @@ jobs:
             if [ -n "${LOAD_ADDR}" ] && [ -x "$obj/tools/mkimage" ] && [ -f "$obj/u-boot.bin" ]; then
               "$obj/tools/mkimage" -A "${ARCH}" -O linux -T kernel -C none \
                 -a "${LOAD_ADDR}" -e "${LOAD_ADDR}" \
-                -n "$(echo "${b} U-Boot ${VER}" | cut -c1-32)" \
+                -n "$(echo "${b} U-Boot ${UBOOT_VER}" | cut -c1-32)" \
                 -d "$obj/u-boot.bin" "$DIST/${b}-u-boot.uimage"
+              [ -s "$DIST/${b}-u-boot.uimage" ] || { echo "::error::[$b] mkimage 没有产出 uImage"; exit 1; }
+            elif [ -n "${LOAD_ADDR}" ]; then
+              echo "警告: [$b] 没有 u-boot.bin 或 mkimage，跳过 uImage"
             fi
 
-            if [ -n "${MAX_KB}" ] && [ -f "$obj/u-boot.bin" ]; then
-              sz=$(( $(stat -c%s "$obj/u-boot.bin") / 1024 ))
-              if [ "$sz" -gt "${MAX_KB}" ]; then
-                echo "::error::${b} u-boot.bin = ${sz} KiB，超过上限 ${MAX_KB} KiB"
-                exit 1
-              fi
+            # 主产物：优先 u-boot.bin，其次 u-boot.img / u-boot.itb
+            primary=""
+            for f in u-boot.bin u-boot.img u-boot.itb; do
+              [ -f "$obj/$f" ] && { primary="$obj/$f"; break; }
+            done
+            if [ -z "$primary" ]; then
+              echo "::error::[$b] 编译完成但没有 u-boot.bin/u-boot.img/u-boot.itb"
+              ls -l "$obj" || true
+              exit 1
             fi
 
-            built+=("${b}|$(stat -c%s "$obj/u-boot.bin" 2>/dev/null || echo 0)")
+            sz=$(( $(stat -c%s "$primary") / 1024 ))
+
+            built+=("${b}|$(basename "$primary")|${sz}")
           done
 
           [ "${#built[@]}" -gt 0 ] || { echo "::error::没有解析到任何机型"; exit 1; }
@@ -175,11 +223,11 @@ jobs:
           (cd "$DIST" && md5sum ./* > md5sum.txt)
 
           echo
-          echo "===== 产物汇总 ====="
-          printf '%-32s %10s\n' "defconfig" "u-boot.bin"
+          echo "===== 产物汇总（U-Boot ${UBOOT_VER}）====="
+          printf '%-32s %-16s %10s\n' "defconfig" "主产物" "KiB"
           for row in "${built[@]}"; do
-            IFS='|' read -r b s <<< "$row"
-            printf '%-32s %10s\n' "$b" "$s"
+            IFS='|' read -r b f s <<< "$row"
+            printf '%-32s %-16s %10s\n' "$b" "$f" "$s"
           done
           ls -l "$DIST"
 
@@ -199,11 +247,7 @@ jobs:
         if: steps.compile.outputs.status == 'success' && !cancelled()
         run: |
           set -euo pipefail
-          if [ -n "${SET_RELEASE_TAG}" ]; then
-            tag="${SET_RELEASE_TAG}"
-          else
-            tag="UBoot_${COMPILE_STARTINGTIME}"
-          fi
+          tag="UBoot_${UBOOT_VER}_${COMPILE_STARTINGTIME}"
           echo "release_tag=${tag}" >> "$GITHUB_OUTPUT"
 
           {
@@ -211,8 +255,8 @@ jobs:
             echo
             echo "- 源码地址: https://github.com/${SET_GIT_REPO}"
             echo "- 分支: ${SET_GIT_BRANCH}"
-            echo "- 提交: ${GITHUB_SHA}"
-            echo "- 版本: $(git describe --tags --always)"
+            echo "- 源码提交: ${UBOOT_SHA}"
+            echo "- U-Boot 版本: ${UBOOT_VER}（取自 Makefile）"
             echo "- 机型: ${SET_BOARDS}"
             echo "- 架构: ${ARCH}"
             echo "- 工具链: ${CROSS_COMPILE}gcc"
@@ -234,19 +278,32 @@ jobs:
           cat /workdir/dist/release.txt
           echo "status=success" >> "$GITHUB_OUTPUT"
 
-      - name: 创建 Release
+      - name: 创建固件 Release
         if: steps.tag.outputs.status == 'success' && !cancelled()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           tag="${{ steps.tag.outputs.release_tag }}"
-          gh api "repos/${{ github.repository }}/git/refs" \
+          title="U-Boot ${UBOOT_VER} build: ${tag}"
+
+          # 收集产物；release.txt 只当 Release 说明，不当附件
+          assets=()
+          for f in /workdir/dist/*; do
+            [ -f "$f" ] || continue
+            [ "$(basename "$f")" = "release.txt" ] && continue
+            assets+=("$f")
+          done
+          [ "${#assets[@]}" -gt 0 ] || { echo "::error::/workdir/dist 下没有产物"; exit 1; }
+          echo "待上传 ${#assets[@]} 个文件:"
+          printf '  %s\n' "${assets[@]}"
+
+          # 先创建 tag，再基于 tag 创建 Release 并上传固件
+          gh api "repos/${GITHUB_REPOSITORY}/git/refs" \
             --method POST \
-            --field ref="refs/tags/$tag" \
-            --field sha="$GITHUB_SHA" || true
-          gh release create "$tag" \
-            --title "U-Boot build: $tag" \
+            --field ref="refs/tags/${tag}" \
+            --field sha="${GITHUB_SHA}" || true
+          gh release create "${tag}" \
+            --title "${title}" \
             --notes-file /workdir/dist/release.txt \
-            $(find /workdir/dist -maxdepth 1 -type f | sort)
-#（注：内容由AI生成）
+            "${assets[@]}"
