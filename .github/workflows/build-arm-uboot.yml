@@ -17,7 +17,7 @@ on:
         required: true
         default: "zx279128s_gm630,zx279128s_f673av9a"
       set_arch:
-        description: "目标架构"
+        description: "目标架构（S905 系列 U-Boot 是 32 位 ARM 镜像，交叉编译器用 aarch64-linux-gnu-）"
         type: choice
         options:
           - arm
